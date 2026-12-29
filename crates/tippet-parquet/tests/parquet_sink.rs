@@ -668,7 +668,96 @@ async fn rejects_invalid_configurations() {
         Err(Error::Config(_))
     ));
 
+    for bad_name in ["", "../escape", "sub/dir", "a\\b", "."] {
+        let mut cfg = ParquetSinkConfig::new(tmp.path().join("bad_name"));
+        cfg.name = Some(bad_name.to_string());
+        assert!(
+            matches!(ParquetSink::new(cfg), Err(Error::Config(_))),
+            "expected Config error for name={bad_name:?}"
+        );
+    }
+
     // Rejecting config must not leave any staging artifacts behind
+    assert!(list_sorted_entries(tmp.path()).is_empty());
+}
+
+#[tokio::test]
+async fn mid_stream_source_error_in_append_mode_cleans_up_and_preserves_existing_files() {
+    let tmp = TempDir::new().expect("temp dir");
+    let target_dir = tmp.path().join("events");
+
+    // Seed existing directory via Run 1
+    let mut cfg1 = ParquetSinkConfig::new(&target_dir);
+    cfg1.write_mode = WriteMode::Append;
+    let s1 = FakeSource::new(vec![make_batch(&[1, 2], &[Some("a"), Some("b")])]);
+    let sink1 = ParquetSink::new(cfg1).expect("sink 1");
+    Pipeline::new(Box::new(s1), Box::new(sink1), PipelineConfig::default())
+        .run()
+        .await
+        .expect("run 1 should succeed");
+
+    let initial_files = list_sorted_entries(&target_dir);
+    assert_eq!(initial_files.len(), 1);
+    let initial_bytes = std::fs::read(&initial_files[0]).expect("read initial file");
+
+    // Run 2 in append mode writes batches to staging then fails mid-stream
+    let failing = FailingSource {
+        good_batches: vec![
+            make_batch(&[10, 20], &[Some("x"), Some("y")]),
+            make_batch(&[30, 40], &[Some("z"), Some("w")]),
+        ],
+        error_message: "append stream interrupted",
+    };
+    let mut cfg2 = ParquetSinkConfig::new(&target_dir);
+    cfg2.write_mode = WriteMode::Append;
+    cfg2.max_rows_per_file = Some(2);
+    let sink2 = ParquetSink::new(cfg2).expect("sink 2");
+
+    let err = Pipeline::new(
+        Box::new(failing),
+        Box::new(sink2),
+        PipelineConfig::default(),
+    )
+    .run()
+    .await
+    .expect_err("mid-stream error should fail pipeline");
+    assert!(matches!(err, Error::Source(_)));
+
+    assert_eq!(list_sorted_entries(tmp.path()), vec![target_dir.clone()]);
+    assert_eq!(list_sorted_entries(&target_dir), initial_files);
+    assert_eq!(
+        std::fs::read(&initial_files[0]).expect("re-read initial file"),
+        initial_bytes
+    );
+    assert_eq!(read_all_ids_from_files(&initial_files), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn empty_source_single_file_replace_removes_stale_existing_file() {
+    let tmp = TempDir::new().expect("temp dir");
+    let target_file = tmp.path().join("snapshot.parquet");
+
+    // Run 1 creates a non-empty file
+    let s1 = FakeSource::new(vec![make_batch(&[1, 2], &[Some("old1"), Some("old2")])]);
+    let sink1 = ParquetSink::new(ParquetSinkConfig::new(&target_file)).expect("sink 1");
+    Pipeline::new(Box::new(s1), Box::new(sink1), PipelineConfig::default())
+        .run()
+        .await
+        .expect("run 1 should succeed");
+    assert!(target_file.is_file());
+
+    // Run 2 with empty source replaces prior output (must not leave stale file behind)
+    let s2 = FakeSource::new(vec![]);
+    let sink2 = ParquetSink::new(ParquetSinkConfig::new(&target_file)).expect("sink 2");
+    let summary = Pipeline::new(Box::new(s2), Box::new(sink2), PipelineConfig::default())
+        .run()
+        .await
+        .expect("empty replace run should succeed");
+    assert_eq!(summary.rows_transferred, 0);
+    assert!(
+        !target_file.exists(),
+        "stale single-file output must not remain after empty replace run"
+    );
     assert!(list_sorted_entries(tmp.path()).is_empty());
 }
 

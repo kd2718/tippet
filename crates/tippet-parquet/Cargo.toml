@@ -11,6 +11,7 @@ async-trait.workspace = true
 parquet.workspace = true
 serde.workspace = true
 tippet-core = { path = "../tippet-core" }
+tokio.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true

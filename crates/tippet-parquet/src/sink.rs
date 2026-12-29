@@ -17,8 +17,12 @@ static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn unique_suffix() -> String {
     let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{pid}-{seq}")
+    format!("{pid}-{nanos}-{seq}")
 }
 
 fn current_unix_epoch() -> u64 {
@@ -35,58 +39,69 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// Parquet `Sink` supporting rolled directory output, single-file output,
-/// configurable compression and row-group sizing, and atomic staging.
-pub struct ParquetSink {
+fn part_filename(part_name: &str, epoch: u64, index: usize) -> String {
+    format!("{part_name}-{epoch}-{index:05}.parquet")
+}
+
+fn create_exclusive_staging_dir(parent: &Path, base_name: &str) -> std::io::Result<PathBuf> {
+    loop {
+        let dir = parent.join(format!(".tippet-tmp-{base_name}-{}", unique_suffix()));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+enum StagingMode {
+    SingleFile {
+        staging_file: PathBuf,
+    },
+    Directory {
+        staging_dir: PathBuf,
+        part_index: usize,
+        staged_files: Vec<PathBuf>,
+    },
+}
+
+struct ParquetSinkInner {
     config: ParquetSinkConfig,
-    single_file: bool,
     epoch: u64,
-    staging_path: PathBuf,
+    mode: StagingMode,
     writer: Option<ArrowWriter<File>>,
-    part_index: usize,
     rows_in_current_file: usize,
     committed: bool,
 }
 
-impl ParquetSink {
-    pub fn new(config: ParquetSinkConfig) -> Result<Self> {
-        let single_file = config.is_single_file();
-
-        if config.row_group_size == 0 {
-            return Err(Error::config("row_group_size must be greater than 0"));
-        }
-        if config.max_file_size == 0 {
-            return Err(Error::config("max_file_size must be greater than 0"));
-        }
-        if config.max_rows_per_file == Some(0) {
-            return Err(Error::config("max_rows_per_file must be greater than 0"));
-        }
-        if single_file && config.write_mode == WriteMode::Append {
-            return Err(Error::config(
-                "append write_mode is not supported for single-file .parquet output",
-            ));
-        }
+impl ParquetSinkInner {
+    fn new(config: ParquetSinkConfig) -> Result<Self> {
+        config.validate()?;
 
         let epoch = current_unix_epoch();
         let parent = parent_dir(&config.path);
         fs::create_dir_all(parent).map_err(Error::sink)?;
 
         let base_name = config.part_name();
-        let staging_path = if single_file {
-            parent.join(format!(".tippet-tmp-{base_name}-{}", unique_suffix()))
+        let mode = if config.is_single_file() {
+            StagingMode::SingleFile {
+                staging_file: parent.join(format!(".tippet-tmp-{base_name}-{}", unique_suffix())),
+            }
         } else {
-            let dir = parent.join(format!(".tippet-tmp-{base_name}-{}", unique_suffix()));
-            fs::create_dir_all(&dir).map_err(Error::sink)?;
-            dir
+            let staging_dir =
+                create_exclusive_staging_dir(parent, &base_name).map_err(Error::sink)?;
+            StagingMode::Directory {
+                staging_dir,
+                part_index: 0,
+                staged_files: Vec::new(),
+            }
         };
 
         Ok(Self {
             config,
-            single_file,
             epoch,
-            staging_path,
+            mode,
             writer: None,
-            part_index: 0,
             rows_in_current_file: 0,
             committed: false,
         })
@@ -99,22 +114,39 @@ impl ParquetSink {
             .build()
     }
 
+    fn write_to_current(&mut self, batch: &RecordBatch) -> Result<()> {
+        if self.writer.is_none() {
+            self.open_writer(batch.schema())?;
+        }
+        self.writer
+            .as_mut()
+            .expect("writer initialized by open_writer")
+            .write(batch)
+            .map_err(Error::sink)
+    }
+
     fn open_writer(&mut self, schema: SchemaRef) -> Result<()> {
-        let path = if self.single_file {
-            self.staging_path.clone()
-        } else {
-            let filename = format!(
-                "{}-{}-{:05}.parquet",
-                self.config.part_name(),
-                self.epoch,
-                self.part_index
-            );
-            self.part_index += 1;
-            self.staging_path.join(filename)
+        let props = self.writer_properties();
+        let part_name = self.config.part_name();
+        let epoch = self.epoch;
+
+        let path = match &mut self.mode {
+            StagingMode::SingleFile { staging_file } => staging_file.clone(),
+            StagingMode::Directory {
+                staging_dir,
+                part_index,
+                staged_files,
+            } => {
+                let filename = part_filename(&part_name, epoch, *part_index);
+                *part_index += 1;
+                let path = staging_dir.join(filename);
+                staged_files.push(path.clone());
+                path
+            }
         };
+
         let file = File::create(path).map_err(Error::sink)?;
-        let writer = ArrowWriter::try_new(file, schema, Some(self.writer_properties()))
-            .map_err(Error::sink)?;
+        let writer = ArrowWriter::try_new(file, schema, Some(props)).map_err(Error::sink)?;
         self.writer = Some(writer);
         self.rows_in_current_file = 0;
         Ok(())
@@ -129,7 +161,7 @@ impl ParquetSink {
     }
 
     fn should_roll(&self) -> bool {
-        if self.single_file || self.rows_in_current_file == 0 {
+        if matches!(self.mode, StagingMode::SingleFile { .. }) || self.rows_in_current_file == 0 {
             return false;
         }
         let row_limit_reached = self
@@ -149,123 +181,17 @@ impl ParquetSink {
         false
     }
 
-    fn commit_replace_dir(&mut self) -> Result<()> {
-        let target = &self.config.path;
-        if target.symlink_metadata().is_ok() {
-            let parent = parent_dir(target);
-            let backup = parent.join(format!(
-                ".tippet-bak-{}-{}",
-                self.config.part_name(),
-                unique_suffix()
-            ));
-
-            // Step 1: move existing target aside.
-            fs::rename(target, &backup).map_err(Error::sink)?;
-
-            // Step 2: move staged directory into target; roll back if this fails.
-            if let Err(err) = fs::rename(&self.staging_path, target) {
-                let _ = fs::rename(&backup, target);
-                return Err(Error::sink(err));
-            }
-            self.committed = true;
-
-            // Step 3: remove backup directory.
-            if backup.is_dir() {
-                fs::remove_dir_all(&backup).map_err(Error::sink)?;
-            } else if backup.symlink_metadata().is_ok() {
-                fs::remove_file(&backup).map_err(Error::sink)?;
-            }
-        } else {
-            fs::rename(&self.staging_path, target).map_err(Error::sink)?;
-            self.committed = true;
-        }
-        Ok(())
-    }
-
-    fn commit_append_dir(&mut self) -> Result<()> {
-        let target = &self.config.path;
-        fs::create_dir_all(target).map_err(Error::sink)?;
-
-        let mut staged_files: Vec<PathBuf> = fs::read_dir(&self.staging_path)
-            .map_err(Error::sink)?
-            .map(|entry| entry.map(|e| e.path()))
-            .collect::<std::io::Result<Vec<_>>>()
-            .map_err(Error::sink)?;
-        staged_files.sort();
-
-        let part_name = self.config.part_name();
-        let mut next_index: usize = 0;
-        let mut committed_files: Vec<PathBuf> = Vec::with_capacity(staged_files.len());
-
-        for src in &staged_files {
-            loop {
-                let filename = format!("{part_name}-{}-{next_index:05}.parquet", self.epoch);
-                let dest = target.join(filename);
-                next_index += 1;
-
-                match fs::hard_link(src, &dest) {
-                    Ok(()) => {
-                        committed_files.push(dest);
-                        break;
-                    }
-                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                    Err(err) => {
-                        for path in &committed_files {
-                            let _ = fs::remove_file(path);
-                        }
-                        return Err(Error::sink(err));
-                    }
-                }
-            }
-        }
-
-        self.committed = true;
-        fs::remove_dir_all(&self.staging_path).map_err(Error::sink)?;
-        Ok(())
-    }
-
-    fn cleanup_staging(&mut self) {
-        self.writer = None;
-        if !self.committed && self.staging_path.exists() {
-            if self.single_file {
-                let _ = fs::remove_file(&self.staging_path);
-            } else {
-                let _ = fs::remove_dir_all(&self.staging_path);
-            }
-        }
-    }
-}
-
-impl Drop for ParquetSink {
-    fn drop(&mut self) {
-        self.cleanup_staging();
-    }
-}
-
-#[async_trait]
-impl Sink for ParquetSink {
-    async fn write_batch(&mut self, batch: RecordBatch) -> Result<()> {
-        if self.single_file {
-            if self.writer.is_none() {
-                self.open_writer(batch.schema())?;
-            }
-            self.writer
-                .as_mut()
-                .expect("writer initialized")
-                .write(&batch)
-                .map_err(Error::sink)?;
+    fn write_batch_sync(&mut self, batch: RecordBatch) -> Result<()> {
+        if matches!(self.mode, StagingMode::SingleFile { .. }) {
+            self.write_to_current(&batch)?;
             self.rows_in_current_file += batch.num_rows();
             return Ok(());
         }
 
         if batch.num_rows() == 0 {
-            if self.writer.is_none() && self.part_index == 0 {
-                self.open_writer(batch.schema())?;
-                self.writer
-                    .as_mut()
-                    .expect("writer initialized")
-                    .write(&batch)
-                    .map_err(Error::sink)?;
+            let is_first_part = matches!(self.mode, StagingMode::Directory { part_index: 0, .. });
+            if self.writer.is_none() && is_first_part {
+                self.write_to_current(&batch)?;
             }
             return Ok(());
         }
@@ -274,10 +200,6 @@ impl Sink for ParquetSink {
         let mut offset = 0;
 
         while offset < total_rows {
-            if self.writer.is_none() {
-                self.open_writer(batch.schema())?;
-            }
-
             let remaining = total_rows - offset;
             let take = match self.config.max_rows_per_file {
                 Some(max_rows) => max_rows
@@ -292,11 +214,7 @@ impl Sink for ParquetSink {
                 batch.slice(offset, take)
             };
 
-            self.writer
-                .as_mut()
-                .expect("writer initialized")
-                .write(&slice)
-                .map_err(Error::sink)?;
+            self.write_to_current(&slice)?;
             self.rows_in_current_file += take;
             offset += take;
 
@@ -308,18 +226,191 @@ impl Sink for ParquetSink {
         Ok(())
     }
 
-    async fn finish(&mut self) -> Result<()> {
+    fn finish_sync(&mut self) -> Result<()> {
         self.close_current_writer()?;
-        if self.single_file {
-            if self.staging_path.exists() {
-                fs::rename(&self.staging_path, &self.config.path).map_err(Error::sink)?;
+        match &self.mode {
+            StagingMode::SingleFile { staging_file } => {
+                let staging_file = staging_file.clone();
+                self.commit_single_file(&staging_file)
+            }
+            StagingMode::Directory {
+                staging_dir,
+                staged_files,
+                ..
+            } => {
+                let staging_dir = staging_dir.clone();
+                let staged_files = staged_files.clone();
+                match self.config.write_mode {
+                    WriteMode::Replace => self.commit_replace_dir(&staging_dir),
+                    WriteMode::Append => self.commit_append_dir(&staging_dir, &staged_files),
+                }
+            }
+        }
+    }
+
+    fn commit_single_file(&mut self, staging_file: &Path) -> Result<()> {
+        if staging_file.exists() {
+            fs::rename(staging_file, &self.config.path).map_err(Error::sink)?;
+        } else if self.config.path.symlink_metadata().is_ok() {
+            // Empty source in single-file replace mode replaces prior output by removing the stale file.
+            fs::remove_file(&self.config.path).map_err(Error::sink)?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+
+    fn commit_replace_dir(&mut self, staging_dir: &Path) -> Result<()> {
+        let target = &self.config.path;
+        if target.symlink_metadata().is_ok() {
+            let parent = parent_dir(target);
+            let backup = loop {
+                let candidate = parent.join(format!(
+                    ".tippet-bak-{}-{}",
+                    self.config.part_name(),
+                    unique_suffix()
+                ));
+                if candidate.symlink_metadata().is_err() {
+                    break candidate;
+                }
+            };
+
+            // Step 1: move existing target aside.
+            fs::rename(target, &backup).map_err(Error::sink)?;
+
+            // Step 2: move staged directory into target; roll back if this fails.
+            if let Err(err) = fs::rename(staging_dir, target) {
+                let _ = fs::rename(&backup, target);
+                return Err(Error::sink(err));
             }
             self.committed = true;
-            return Ok(());
+
+            // Step 3: remove backup directory.
+            if let Ok(meta) = backup.symlink_metadata() {
+                if meta.is_dir() {
+                    fs::remove_dir_all(&backup).map_err(Error::sink)?;
+                } else {
+                    fs::remove_file(&backup).map_err(Error::sink)?;
+                }
+            }
+        } else {
+            fs::rename(staging_dir, target).map_err(Error::sink)?;
+            self.committed = true;
         }
-        match self.config.write_mode {
-            WriteMode::Replace => self.commit_replace_dir(),
-            WriteMode::Append => self.commit_append_dir(),
+        Ok(())
+    }
+
+    fn commit_append_dir(&mut self, staging_dir: &Path, staged_files: &[PathBuf]) -> Result<()> {
+        let target = &self.config.path;
+        let target_existed = target.symlink_metadata().is_ok();
+        fs::create_dir_all(target).map_err(Error::sink)?;
+
+        let part_name = self.config.part_name();
+        let mut next_index: usize = 0;
+        let mut committed_files: Vec<PathBuf> = Vec::with_capacity(staged_files.len());
+
+        for src in staged_files {
+            loop {
+                let filename = part_filename(&part_name, self.epoch, next_index);
+                let dest = target.join(filename);
+                next_index += 1;
+
+                match fs::hard_link(src, &dest) {
+                    Ok(()) => {
+                        committed_files.push(dest);
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        for path in &committed_files {
+                            let _ = fs::remove_file(path);
+                        }
+                        if !target_existed {
+                            let _ = fs::remove_dir(target);
+                        }
+                        return Err(Error::sink(err));
+                    }
+                }
+            }
         }
+
+        self.committed = true;
+        fs::remove_dir_all(staging_dir).map_err(Error::sink)?;
+        Ok(())
+    }
+
+    fn cleanup_staging(&mut self) {
+        self.writer = None;
+        if self.committed {
+            return;
+        }
+        match &self.mode {
+            StagingMode::SingleFile { staging_file } => {
+                if staging_file.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(staging_file);
+                }
+            }
+            StagingMode::Directory { staging_dir, .. } => {
+                if staging_dir.symlink_metadata().is_ok() {
+                    let _ = fs::remove_dir_all(staging_dir);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ParquetSinkInner {
+    fn drop(&mut self) {
+        self.cleanup_staging();
+    }
+}
+
+/// Parquet `Sink` supporting rolled directory output, single-file output,
+/// configurable compression and row-group sizing, and atomic staging.
+pub struct ParquetSink {
+    inner: Option<ParquetSinkInner>,
+}
+
+impl ParquetSink {
+    /// Create a new `ParquetSink` with the given configuration.
+    pub fn new(config: ParquetSinkConfig) -> Result<Self> {
+        let inner = ParquetSinkInner::new(config)?;
+        Ok(Self { inner: Some(inner) })
+    }
+}
+
+#[async_trait]
+impl Sink for ParquetSink {
+    async fn write_batch(&mut self, batch: RecordBatch) -> Result<()> {
+        let mut inner = self
+            .inner
+            .take()
+            .ok_or_else(|| Error::config("ParquetSink is no longer active"))?;
+
+        let (inner, result) = tokio::task::spawn_blocking(move || {
+            let res = inner.write_batch_sync(batch);
+            (inner, res)
+        })
+        .await
+        .map_err(|err| Error::TaskJoin(err.to_string()))?;
+
+        self.inner = Some(inner);
+        result
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        let mut inner = self
+            .inner
+            .take()
+            .ok_or_else(|| Error::config("ParquetSink is no longer active"))?;
+
+        let (inner, result) = tokio::task::spawn_blocking(move || {
+            let res = inner.finish_sync();
+            (inner, res)
+        })
+        .await
+        .map_err(|err| Error::TaskJoin(err.to_string()))?;
+
+        self.inner = Some(inner);
+        result
     }
 }
