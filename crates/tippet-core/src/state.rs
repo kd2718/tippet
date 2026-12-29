@@ -53,7 +53,7 @@ impl Default for StateBackend {
 /// explicit backend is set, defaults to the local JSON `file` backend.
 /// Setting `backend: StateBackend::None` explicitly disables state tracking
 /// even if `enabled` is `true`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateConfig {
     /// Whether state tracking is enabled for this `Pipeline`. Defaults to `false`.
     #[serde(default)]
@@ -67,17 +67,6 @@ pub struct StateConfig {
     /// Backend selection when no explicit `StateStore` instance is injected.
     #[serde(default)]
     pub backend: StateBackend,
-}
-
-impl Default for StateConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            pipeline_id: None,
-            cursor_column: None,
-            backend: StateBackend::default(),
-        }
-    }
 }
 
 impl StateConfig {

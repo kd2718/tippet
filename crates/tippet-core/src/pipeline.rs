@@ -1,12 +1,16 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::cursor::{Cursor, CursorTracker};
 use crate::error::{Error, Result};
 use crate::metadata::{ExtractionMetadataConfig, MetadataDecorator};
-use crate::traits::{ExtractOptions, Sink, Source};
+use crate::state::{FileStateStore, StateBackend, StateConfig};
+use crate::traits::{ExtractOptions, Sink, Source, StateStore};
 
 /// Default number of rows per `RecordBatch` requested from a `Source`.
 pub const DEFAULT_BATCH_SIZE: usize = 65_536;
@@ -20,6 +24,7 @@ pub struct PipelineConfig {
     pub batch_size: usize,
     pub buffer_size: usize,
     pub extraction_metadata: ExtractionMetadataConfig,
+    pub state: StateConfig,
 }
 
 impl Default for PipelineConfig {
@@ -28,6 +33,7 @@ impl Default for PipelineConfig {
             batch_size: DEFAULT_BATCH_SIZE,
             buffer_size: DEFAULT_BUFFER_SIZE,
             extraction_metadata: ExtractionMetadataConfig::default(),
+            state: StateConfig::default(),
         }
     }
 }
@@ -38,6 +44,7 @@ pub struct RunSummary {
     pub rows_transferred: u64,
     pub batches_processed: u64,
     pub elapsed: Duration,
+    pub cursor: Option<Cursor>,
 }
 
 /// Ensures a spawned task is aborted if the owning future is dropped early.
@@ -74,6 +81,7 @@ pub struct Pipeline {
     source: Box<dyn Source>,
     sink: Box<dyn Sink>,
     config: PipelineConfig,
+    state_store: Option<Arc<dyn StateStore>>,
 }
 
 impl Pipeline {
@@ -82,7 +90,50 @@ impl Pipeline {
             source,
             sink,
             config,
+            state_store: None,
         }
+    }
+
+    /// Attach an explicit `StateStore` instance to this `Pipeline`.
+    ///
+    /// Only used when `config.state` is active (`enabled == true` and backend is not `none`).
+    pub fn with_state_store(mut self, state_store: Arc<dyn StateStore>) -> Self {
+        self.state_store = Some(state_store);
+        self
+    }
+
+    fn resolve_state_context(&self) -> Result<Option<(String, Arc<dyn StateStore>)>> {
+        if !self.config.state.is_active() {
+            return Ok(None);
+        }
+
+        let pipeline_id = match self.config.state.pipeline_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => id.to_string(),
+            _ => {
+                return Err(Error::config(
+                    "state.pipeline_id must be set and non-empty when state tracking is enabled",
+                ));
+            }
+        };
+
+        if let Some(col) = self.config.state.cursor_column.as_deref()
+            && col.trim().is_empty()
+        {
+            return Err(Error::config(
+                "state.cursor_column must not be empty when specified",
+            ));
+        }
+
+        let store: Arc<dyn StateStore> = if let Some(ref injected) = self.state_store {
+            Arc::clone(injected)
+        } else {
+            match &self.config.state.backend {
+                StateBackend::File { path } => Arc::new(FileStateStore::new(path)),
+                StateBackend::None => unreachable!("is_active() excludes StateBackend::None"),
+            }
+        };
+
+        Ok(Some((pipeline_id, store)))
     }
 
     pub async fn run(mut self) -> Result<RunSummary> {
@@ -93,16 +144,46 @@ impl Pipeline {
             return Err(Error::config("buffer_size must be greater than 0"));
         }
 
+        let state_ctx = self.resolve_state_context()?;
         let start = Instant::now();
+        let run_started_at = Utc::now();
         let decorator = MetadataDecorator::for_run(&self.config.extraction_metadata)?;
-        if let Some(ref dec) = decorator {
-            let source_schema = self.source.schema().await?;
-            dec.check_schema(source_schema.as_ref())?;
+        let cursor_column = state_ctx
+            .as_ref()
+            .and_then(|_| self.config.state.cursor_column.clone());
+
+        let source_schema = if decorator.is_some() || cursor_column.is_some() {
+            let schema = self.source.schema().await?;
+            if let Some(ref dec) = decorator {
+                dec.check_schema(schema.as_ref())?;
+            }
+            Some(schema)
+        } else {
+            None
+        };
+
+        // Validate cursor_column against source schema before reading state or extracting.
+        if let (Some(col), Some(schema)) = (&cursor_column, &source_schema) {
+            CursorTracker::new(col.clone(), schema.as_ref(), None)?;
         }
+
+        let prior_cursor = match &state_ctx {
+            Some((pipeline_id, store)) => store.get(pipeline_id).await?,
+            None => None,
+        };
+
+        let mut cursor_tracker = match (cursor_column, &source_schema) {
+            (Some(col), Some(schema)) => Some(CursorTracker::new(
+                col,
+                schema.as_ref(),
+                prior_cursor.as_ref().and_then(|c| c.cursor_value.clone()),
+            )?),
+            _ => None,
+        };
 
         let options = ExtractOptions {
             batch_size: self.config.batch_size,
-            cursor: None,
+            cursor: prior_cursor,
         };
         let mut stream = self.source.extract(options).await?;
 
@@ -127,6 +208,13 @@ impl Pipeline {
 
         while let Some(batch) = rx.recv().await {
             let batch_rows = batch.num_rows() as u64;
+            if let Some(ref mut tracker) = cursor_tracker
+                && let Err(err) = tracker.observe_batch(&batch)
+            {
+                drop(rx);
+                producer.abort_and_join().await;
+                return Err(err);
+            }
             let write_result = match &decorator {
                 Some(dec) => match dec.decorate_batch(batch) {
                     Ok(decorated) => self.sink.write_batch(decorated).await,
@@ -150,10 +238,28 @@ impl Pipeline {
 
         self.sink.finish().await?;
 
+        let committed_cursor = match state_ctx {
+            Some((pipeline_id, store)) => {
+                let cursor_value = match cursor_tracker {
+                    Some(tracker) => tracker.finish()?,
+                    None => None,
+                };
+                let cursor = Cursor {
+                    pipeline_id,
+                    last_extracted_at: run_started_at,
+                    cursor_value,
+                };
+                store.set(&cursor).await?;
+                Some(cursor)
+            }
+            None => None,
+        };
+
         Ok(RunSummary {
             rows_transferred,
             batches_processed,
             elapsed: start.elapsed(),
+            cursor: committed_cursor,
         })
     }
 }
