@@ -1,3 +1,7 @@
+## Git workflow
+
+Always create a feature branch off `main` before making changes, commit work to that branch, and open a pull request for review instead of committing directly to `main`.
+
 ## Agent skills
 
 ### Issue tracker
