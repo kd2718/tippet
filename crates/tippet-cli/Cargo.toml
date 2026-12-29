@@ -1,0 +1,9 @@
+[package]
+name = "tippet-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tippet"
+path = "src/main.rs"
