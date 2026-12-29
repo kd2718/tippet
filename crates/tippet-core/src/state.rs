@@ -1,0 +1,203 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+use tokio::sync::Mutex;
+
+use crate::cursor::Cursor;
+use crate::error::{Error, Result};
+use crate::traits::StateStore;
+
+/// Default local file path used when state tracking is enabled with the `file` backend.
+pub const DEFAULT_STATE_FILE_PATH: &str = ".tippet/state.json";
+
+fn default_state_file_path() -> PathBuf {
+    PathBuf::from(DEFAULT_STATE_FILE_PATH)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Configured **State Store** backend for a `Pipeline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case")]
+pub enum StateBackend {
+    /// Explicitly disables state persistence (`none`).
+    None,
+    /// Local JSON file backend (`file`), the default when state tracking is enabled.
+    File {
+        #[serde(default = "default_state_file_path")]
+        path: PathBuf,
+    },
+}
+
+impl Default for StateBackend {
+    fn default() -> Self {
+        Self::File {
+            path: default_state_file_path(),
+        }
+    }
+}
+
+/// Opt-in **State Store** and **Cursor** tracking configuration for a `Pipeline`.
+///
+/// Disabled by default (`enabled: false`). When `enabled` is `true` and no
+/// explicit backend is set, defaults to the local JSON `file` backend.
+/// Setting `backend: StateBackend::None` explicitly disables state tracking
+/// even if `enabled` is `true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateConfig {
+    /// Whether state tracking is enabled for this `Pipeline`. Defaults to `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Unique identifier for this `Pipeline` in the `StateStore`.
+    #[serde(default)]
+    pub pipeline_id: Option<String>,
+    /// Optional source column whose maximum value is tracked as `cursor_value`.
+    #[serde(default)]
+    pub cursor_column: Option<String>,
+    /// Backend selection when no explicit `StateStore` instance is injected.
+    #[serde(default)]
+    pub backend: StateBackend,
+}
+
+impl Default for StateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pipeline_id: None,
+            cursor_column: None,
+            backend: StateBackend::default(),
+        }
+    }
+}
+
+impl StateConfig {
+    /// Construct an enabled state configuration for `pipeline_id` using the
+    /// default local `file` backend.
+    pub fn enabled(pipeline_id: impl Into<String>) -> Self {
+        Self {
+            enabled: true,
+            pipeline_id: Some(pipeline_id.into()),
+            cursor_column: None,
+            backend: StateBackend::default(),
+        }
+    }
+
+    /// Construct an explicitly disabled (`none`) state configuration.
+    pub fn none() -> Self {
+        Self {
+            enabled: false,
+            pipeline_id: None,
+            cursor_column: None,
+            backend: StateBackend::None,
+        }
+    }
+
+    /// Set the `cursor_column` tracked across extracted batches.
+    pub fn with_cursor_column(mut self, column: impl Into<String>) -> Self {
+        self.cursor_column = Some(column.into());
+        self
+    }
+
+    /// Set a local JSON file path for the `file` backend.
+    pub fn with_file_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.backend = StateBackend::File { path: path.into() };
+        self
+    }
+
+    /// Returns `true` when state tracking is active for this `Pipeline`.
+    pub fn is_active(&self) -> bool {
+        self.enabled && !matches!(self.backend, StateBackend::None)
+    }
+}
+
+/// No-op `StateStore` backend (`none`) that never reads or persists state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoopStateStore;
+
+#[async_trait]
+impl StateStore for NoopStateStore {
+    async fn get(&self, _pipeline_id: &str) -> Result<Option<Cursor>> {
+        Ok(None)
+    }
+
+    async fn set(&self, _cursor: &Cursor) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Local JSON file `StateStore` backend (`file`) with atomic read/write updates.
+///
+/// Stores a JSON object mapping `pipeline_id` to its `Cursor` record and writes
+/// updates via a sibling temporary file + atomic rename so readers never observe
+/// partial or corrupted state.
+#[derive(Debug)]
+pub struct FileStateStore {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileStateStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_all_sync(&self) -> Result<BTreeMap<String, Cursor>> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(err) => return Err(Error::state_store(err)),
+        };
+
+        serde_json::from_slice(&bytes).map_err(Error::state_store)
+    }
+
+    fn write_all_sync(&self, entries: &BTreeMap<String, Cursor>) -> Result<()> {
+        let parent = parent_dir(&self.path);
+        fs::create_dir_all(parent).map_err(Error::state_store)?;
+
+        let bytes = serde_json::to_vec_pretty(entries).map_err(Error::state_store)?;
+
+        let mut tmp = NamedTempFile::new_in(parent).map_err(Error::state_store)?;
+        tmp.as_file_mut()
+            .write_all(&bytes)
+            .map_err(Error::state_store)?;
+        tmp.as_file().sync_all().map_err(Error::state_store)?;
+        tmp.persist(&self.path)
+            .map_err(|err| Error::state_store(err.error))?;
+
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StateStore for FileStateStore {
+    async fn get(&self, pipeline_id: &str) -> Result<Option<Cursor>> {
+        let _guard = self.lock.lock().await;
+        let entries = self.read_all_sync()?;
+        Ok(entries.get(pipeline_id).cloned())
+    }
+
+    async fn set(&self, cursor: &Cursor) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let mut entries = self.read_all_sync()?;
+        entries.insert(cursor.pipeline_id.clone(), cursor.clone());
+        self.write_all_sync(&entries)
+    }
+}

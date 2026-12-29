@@ -4,6 +4,7 @@ pub mod cursor;
 pub mod error;
 pub mod metadata;
 pub mod pipeline;
+pub mod state;
 pub mod traits;
 
 pub use arrow_array::RecordBatch;
@@ -14,4 +15,7 @@ pub use cursor::Cursor;
 pub use error::{Error, Result};
 pub use metadata::{EXTRACTED_AT_COLUMN, ExtractionMetadataConfig, RUN_ID_COLUMN};
 pub use pipeline::{DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, Pipeline, PipelineConfig, RunSummary};
+pub use state::{
+    DEFAULT_STATE_FILE_PATH, FileStateStore, NoopStateStore, StateBackend, StateConfig,
+};
 pub use traits::{Connector, ExtractOptions, RecordBatchStream, Sink, Source, StateStore};
