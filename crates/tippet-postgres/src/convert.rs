@@ -62,8 +62,8 @@ impl<'a> FromSql<'a> for PgJsonText {
 /// Convert a `NaiveDate` to Arrow `Date32` days since 1970-01-01.
 pub fn date_to_arrow_days(date: NaiveDate) -> Result<i32, PostgresError> {
     let days = date.signed_duration_since(UNIX_EPOCH_DATE).num_days();
-    i32::try_from(days).map_err(|_| {
-        PostgresError::Config(format!("date {date} is out of Arrow Date32 range"))
+    i32::try_from(days).map_err(|_| PostgresError::DateOutOfRange {
+        date: date.to_string(),
     })
 }
 
@@ -106,7 +106,7 @@ enum ColumnBuilder {
 }
 
 impl ColumnBuilder {
-    fn new(kind: ColumnKind, capacity: usize) -> Result<Self, PostgresError> {
+    fn new(kind: ColumnKind, capacity: usize) -> Self {
         let dec_builder = || {
             Decimal128Builder::with_capacity(capacity).with_data_type(DataType::Decimal128(
                 DEFAULT_NUMERIC_PRECISION,
@@ -114,8 +114,10 @@ impl ColumnBuilder {
             ))
         };
 
-        Ok(match kind {
-            ColumnKind::TextFallback => Self::Utf8(StringBuilder::with_capacity(capacity, capacity * 16)),
+        match kind {
+            ColumnKind::TextFallback => {
+                Self::Utf8(StringBuilder::with_capacity(capacity, capacity * 16))
+            }
             ColumnKind::Scalar(scalar) => match scalar {
                 PgScalarKind::Int2 => Self::Int16(Int16Builder::with_capacity(capacity)),
                 PgScalarKind::Int4 => Self::Int32(Int32Builder::with_capacity(capacity)),
@@ -123,7 +125,10 @@ impl ColumnBuilder {
                 PgScalarKind::Float4 => Self::Float32(Float32Builder::with_capacity(capacity)),
                 PgScalarKind::Float8 => Self::Float64(Float64Builder::with_capacity(capacity)),
                 PgScalarKind::Bool => Self::Bool(BooleanBuilder::with_capacity(capacity)),
-                PgScalarKind::Text | PgScalarKind::Uuid | PgScalarKind::Json | PgScalarKind::Jsonb => {
+                PgScalarKind::Text
+                | PgScalarKind::Uuid
+                | PgScalarKind::Json
+                | PgScalarKind::Jsonb => {
                     Self::Utf8(StringBuilder::with_capacity(capacity, capacity * 16))
                 }
                 PgScalarKind::Numeric => Self::Decimal128(dec_builder()),
@@ -145,9 +150,10 @@ impl ColumnBuilder {
                 PgScalarKind::Float4 => Self::Float32List(ListBuilder::new(Float32Builder::new())),
                 PgScalarKind::Float8 => Self::Float64List(ListBuilder::new(Float64Builder::new())),
                 PgScalarKind::Bool => Self::BoolList(ListBuilder::new(BooleanBuilder::new())),
-                PgScalarKind::Text | PgScalarKind::Uuid | PgScalarKind::Json | PgScalarKind::Jsonb => {
-                    Self::Utf8List(ListBuilder::new(StringBuilder::new()))
-                }
+                PgScalarKind::Text
+                | PgScalarKind::Uuid
+                | PgScalarKind::Json
+                | PgScalarKind::Jsonb => Self::Utf8List(ListBuilder::new(StringBuilder::new())),
                 PgScalarKind::Numeric => {
                     let inner = Decimal128Builder::new().with_data_type(DataType::Decimal128(
                         DEFAULT_NUMERIC_PRECISION,
@@ -164,7 +170,7 @@ impl ColumnBuilder {
                 )),
                 PgScalarKind::Bytea => Self::BinaryList(ListBuilder::new(BinaryBuilder::new())),
             },
-        })
+        }
     }
 
     fn finish(&mut self) -> arrow_array::ArrayRef {
@@ -211,6 +217,30 @@ fn decode_cell<'a, T: FromSql<'a>>(
         })
 }
 
+fn try_append_list<'a, T, B, F>(
+    row: &'a Row,
+    index: usize,
+    column: &str,
+    builder: &mut ListBuilder<B>,
+    mut push_item: F,
+) -> Result<(), PostgresError>
+where
+    T: FromSql<'a> + Sync,
+    B: arrow_array::builder::ArrayBuilder,
+    F: FnMut(&mut B, Option<T>) -> Result<(), PostgresError>,
+{
+    match decode_cell::<Vec<Option<T>>>(row, index, column)? {
+        Some(items) => {
+            for item in items {
+                push_item(builder.values(), item)?;
+            }
+            builder.append(true);
+        }
+        None => builder.append(false),
+    }
+    Ok(())
+}
+
 /// Converts a slice of `tokio_postgres::Row`s into an Arrow `RecordBatch` according to `plan`.
 pub(crate) fn rows_to_record_batch(
     plan: &SchemaPlan,
@@ -218,10 +248,10 @@ pub(crate) fn rows_to_record_batch(
 ) -> Result<RecordBatch, PostgresError> {
     let num_rows = rows.len();
     let columns = plan.columns();
-    let mut builders = Vec::with_capacity(columns.len());
-    for col in columns {
-        builders.push(ColumnBuilder::new(col.kind(), num_rows)?);
-    }
+    let mut builders: Vec<ColumnBuilder> = columns
+        .iter()
+        .map(|col| ColumnBuilder::new(col.kind(), num_rows))
+        .collect();
 
     for row in rows {
         for (idx, (col, builder)) in columns.iter().zip(builders.iter_mut()).enumerate() {
@@ -301,189 +331,108 @@ pub(crate) fn rows_to_record_batch(
 
                 // Arrays
                 (ColumnKind::Array(PgScalarKind::Int2), ColumnBuilder::Int16List(b)) => {
-                    match decode_cell::<Vec<Option<i16>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                b.values().append_option(item);
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<i16, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item);
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Int4), ColumnBuilder::Int32List(b)) => {
-                    match decode_cell::<Vec<Option<i32>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                b.values().append_option(item);
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<i32, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item);
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Int8), ColumnBuilder::Int64List(b)) => {
-                    match decode_cell::<Vec<Option<i64>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                b.values().append_option(item);
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<i64, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item);
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Float4), ColumnBuilder::Float32List(b)) => {
-                    match decode_cell::<Vec<Option<f32>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                b.values().append_option(item);
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<f32, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item);
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Float8), ColumnBuilder::Float64List(b)) => {
-                    match decode_cell::<Vec<Option<f64>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                b.values().append_option(item);
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<f64, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item);
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Bool), ColumnBuilder::BoolList(b)) => {
-                    match decode_cell::<Vec<Option<bool>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                b.values().append_option(item);
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<bool, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item);
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Text), ColumnBuilder::Utf8List(b)) => {
-                    match decode_cell::<Vec<Option<String>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                b.values().append_option(item);
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<String, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item);
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Numeric), ColumnBuilder::Decimal128List(b)) => {
-                    match decode_cell::<Vec<Option<PgNumeric>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                match item {
-                                    Some(num) => {
-                                        let v = num.to_decimal128(
-                                            name,
-                                            DEFAULT_NUMERIC_PRECISION,
-                                            DEFAULT_NUMERIC_SCALE,
-                                        )?;
-                                        b.values().append_value(v);
-                                    }
-                                    None => b.values().append_null(),
-                                }
-                            }
-                            b.append(true);
+                    try_append_list::<PgNumeric, _, _>(row, idx, name, b, |vals, item| {
+                        match item {
+                            Some(num) => vals.append_value(num.to_decimal128(
+                                name,
+                                DEFAULT_NUMERIC_PRECISION,
+                                DEFAULT_NUMERIC_SCALE,
+                            )?),
+                            None => vals.append_null(),
                         }
-                        None => b.append(false),
-                    }
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Date), ColumnBuilder::Date32List(b)) => {
-                    match decode_cell::<Vec<Option<NaiveDate>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                match item {
-                                    Some(d) => b.values().append_value(date_to_arrow_days(d)?),
-                                    None => b.values().append_null(),
-                                }
-                            }
-                            b.append(true);
+                    try_append_list::<NaiveDate, _, _>(row, idx, name, b, |vals, item| {
+                        match item {
+                            Some(d) => vals.append_value(date_to_arrow_days(d)?),
+                            None => vals.append_null(),
                         }
-                        None => b.append(false),
-                    }
+                        Ok(())
+                    })?;
                 }
                 (
                     ColumnKind::Array(PgScalarKind::Timestamp),
                     ColumnBuilder::TimestampNaiveList(b),
-                ) => match decode_cell::<Vec<Option<NaiveDateTime>>>(row, idx, name)? {
-                    Some(items) => {
-                        for item in items {
-                            match item {
-                                Some(dt) => {
-                                    b.values().append_value(naive_timestamp_to_micros(dt))
-                                }
-                                None => b.values().append_null(),
-                            }
-                        }
-                        b.append(true);
-                    }
-                    None => b.append(false),
-                },
+                ) => {
+                    try_append_list::<NaiveDateTime, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item.map(naive_timestamp_to_micros));
+                        Ok(())
+                    })?;
+                }
                 (
                     ColumnKind::Array(PgScalarKind::Timestamptz),
                     ColumnBuilder::TimestampUtcList(b),
-                ) => match decode_cell::<Vec<Option<DateTime<Utc>>>>(row, idx, name)? {
-                    Some(items) => {
-                        for item in items {
-                            match item {
-                                Some(dt) => b.values().append_value(utc_timestamp_to_micros(dt)),
-                                None => b.values().append_null(),
-                            }
-                        }
-                        b.append(true);
-                    }
-                    None => b.append(false),
-                },
+                ) => {
+                    try_append_list::<DateTime<Utc>, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item.map(utc_timestamp_to_micros));
+                        Ok(())
+                    })?;
+                }
                 (ColumnKind::Array(PgScalarKind::Uuid), ColumnBuilder::Utf8List(b)) => {
-                    match decode_cell::<Vec<Option<Uuid>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                match item {
-                                    Some(u) => b.values().append_value(u.to_string()),
-                                    None => b.values().append_null(),
-                                }
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<Uuid, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item.map(|u| u.to_string()));
+                        Ok(())
+                    })?;
                 }
                 (ColumnKind::Array(PgScalarKind::Bytea), ColumnBuilder::BinaryList(b)) => {
-                    match decode_cell::<Vec<Option<Vec<u8>>>>(row, idx, name)? {
-                        Some(items) => {
-                            for item in items {
-                                b.values().append_option(item);
-                            }
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
+                    try_append_list::<Vec<u8>, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item);
+                        Ok(())
+                    })?;
                 }
                 (
                     ColumnKind::Array(PgScalarKind::Json | PgScalarKind::Jsonb),
                     ColumnBuilder::Utf8List(b),
-                ) => match decode_cell::<Vec<Option<PgJsonText>>>(row, idx, name)? {
-                    Some(items) => {
-                        for item in items {
-                            match item {
-                                Some(j) => b.values().append_value(j.as_str()),
-                                None => b.values().append_null(),
-                            }
-                        }
-                        b.append(true);
-                    }
-                    None => b.append(false),
-                },
+                ) => {
+                    try_append_list::<PgJsonText, _, _>(row, idx, name, b, |vals, item| {
+                        vals.append_option(item.map(PgJsonText::into_string));
+                        Ok(())
+                    })?;
+                }
 
                 _ => unreachable!("ColumnBuilder variant always matches ColumnKind"),
             }

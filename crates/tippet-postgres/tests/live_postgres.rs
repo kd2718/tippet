@@ -344,6 +344,38 @@ async fn live_incremental_cursor_filtering_in_table_and_query_modes() {
     .unwrap();
     assert_eq!(summary2.rows_transferred, 0);
 
+    // Table mode with an explicit mid-table cursor (actor_id > 5) returns only delta rows
+    let table_delta_source = conn
+        .source(
+            PostgresSourceConfig::table("actor")
+                .with_schema("public")
+                .with_cursor_column("actor_id"),
+        )
+        .unwrap();
+    let mut table_delta_stream = table_delta_source
+        .extract(ExtractOptions {
+            batch_size: 10,
+            cursor: Some(Cursor {
+                pipeline_id: "pagila-actors-table-delta".into(),
+                last_extracted_at: Utc::now(),
+                cursor_value: Some(json!(5)),
+            }),
+        })
+        .await
+        .unwrap();
+    let mut table_delta_ids = Vec::new();
+    while let Some(batch) = table_delta_stream.next().await {
+        let batch = batch.unwrap();
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        table_delta_ids.extend(col.iter().flatten());
+    }
+    assert!(!table_delta_ids.is_empty());
+    assert!(table_delta_ids.iter().all(|&id| id > 5));
+
     // Custom SQL query mode with explicit cursor value > 5
     let query_source = conn
         .source(

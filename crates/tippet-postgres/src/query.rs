@@ -14,6 +14,10 @@ use crate::types::SchemaPlan;
 const DATE_FORMAT: &str = "%Y-%m-%d";
 const NAIVE_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f";
 
+pub(crate) fn sanitize_sql(sql: &str) -> &str {
+    sql.trim().trim_end_matches(';').trim()
+}
+
 /// Safely double-quote a PostgreSQL identifier, escaping embedded `"` as `""`.
 pub(crate) fn quote_ident(ident: &str) -> String {
     let escaped = ident.replace('"', "\"\"");
@@ -48,9 +52,7 @@ pub fn build_base_sql(
                 Ok(format!("SELECT * FROM {target}"))
             }
         }
-        SourceMode::Query { sql } => {
-            Ok(sql.trim().trim_end_matches(';').trim().to_string())
-        }
+        SourceMode::Query { sql } => Ok(sanitize_sql(sql).to_string()),
     }
 }
 
@@ -80,7 +82,7 @@ pub fn wrap_sql_with_text_casts(
     }
 
     Ok(format!(
-        "SELECT {} FROM ({base_sql}) AS _tippet_src",
+        "SELECT {} FROM (\n{base_sql}\n) AS _tippet_src",
         projections.join(", ")
     ))
 }
@@ -143,7 +145,11 @@ impl PgCursorParam {
                     .as_f64()
                     .filter(|f| f.is_finite())
                     .ok_or_else(|| bind_err(format!("expected finite float for float4, got {value}")))?;
-                Ok(Self::Float4(v as f32))
+                let narrowed = v as f32;
+                if !narrowed.is_finite() {
+                    return Err(bind_err(format!("value {v} out of range for float4")));
+                }
+                Ok(Self::Float4(narrowed))
             }
             Type::FLOAT8 => {
                 let v = value
@@ -241,23 +247,10 @@ impl ToSql for PgCursorParam {
     }
 
     fn accepts(ty: &Type) -> bool {
-        matches!(
-            *ty,
-            Type::INT2
-                | Type::INT4
-                | Type::INT8
-                | Type::FLOAT4
-                | Type::FLOAT8
-                | Type::TEXT
-                | Type::VARCHAR
-                | Type::BPCHAR
-                | Type::NAME
-                | Type::DATE
-                | Type::TIMESTAMP
-                | Type::TIMESTAMPTZ
-                | Type::UUID
-                | Type::NUMERIC
-        ) || true // Allow `PgCursorParam::Null` to bind SQL NULL for any parameter type.
+        // Allow `PgCursorParam::Null` to bind SQL NULL for any parameter type;
+        // non-null variants are already validated against `ty` in `from_json`.
+        let _ = ty;
+        true
     }
 
     tokio_postgres::types::to_sql_checked!();

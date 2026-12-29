@@ -150,7 +150,7 @@ impl PostgresSourceConfig {
                 }
             }
             SourceMode::Query { sql } => {
-                if sql.trim().trim_end_matches(';').trim().is_empty() {
+                if crate::query::sanitize_sql(sql).is_empty() {
                     return Err(PostgresError::Config(
                         "SQL query must not be empty".to_string(),
                     ));

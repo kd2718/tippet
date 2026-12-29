@@ -28,6 +28,25 @@ pub enum PgNumeric {
     NegInfinity,
 }
 
+fn parse_base10000_chunks(padded: &str, original: &str) -> Result<Vec<u16>, String> {
+    let mut out = Vec::with_capacity(padded.len() / 4);
+    for chunk in padded.as_bytes().as_chunks::<4>().0 {
+        let val: u16 = std::str::from_utf8(chunk)
+            .unwrap()
+            .parse()
+            .map_err(|_| format!("invalid decimal string: '{original}'"))?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn write_special_numeric(sign: u16, out: &mut BytesMut) {
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0i16.to_be_bytes());
+    out.extend_from_slice(&sign.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+}
+
 impl PgNumeric {
     /// Convert this PostgreSQL `numeric` value to an unscaled Arrow `Decimal128`
     /// integer at the given `(precision, scale)`.
@@ -171,31 +190,21 @@ impl PgNumeric {
             });
         }
 
-        let mut int_digits = Vec::new();
-        if !int_trimmed.is_empty() {
+        let int_digits = if int_trimmed.is_empty() {
+            Vec::new()
+        } else {
             let pad = (4 - (int_trimmed.len() % 4)) % 4;
             let padded = format!("{}{int_trimmed}", "0".repeat(pad));
-            for chunk in padded.as_bytes().as_chunks::<4>().0 {
-                let val: u16 = std::str::from_utf8(chunk)
-                    .unwrap()
-                    .parse()
-                    .map_err(|_| format!("invalid decimal string: '{input}'"))?;
-                int_digits.push(val);
-            }
-        }
+            parse_base10000_chunks(&padded, input)?
+        };
 
-        let mut frac_digits = Vec::new();
-        if !frac_trimmed.is_empty() {
+        let frac_digits = if frac_trimmed.is_empty() {
+            Vec::new()
+        } else {
             let pad = (4 - (frac_trimmed.len() % 4)) % 4;
             let padded = format!("{frac_trimmed}{}", "0".repeat(pad));
-            for chunk in padded.as_bytes().as_chunks::<4>().0 {
-                let val: u16 = std::str::from_utf8(chunk)
-                    .unwrap()
-                    .parse()
-                    .map_err(|_| format!("invalid decimal string: '{input}'"))?;
-                frac_digits.push(val);
-            }
-        }
+            parse_base10000_chunks(&padded, input)?
+        };
 
         let mut weight = i16::try_from(int_digits.len() as isize - 1)
             .map_err(|_| format!("decimal weight overflow: '{input}'"))?;
@@ -255,24 +264,15 @@ impl ToSql for PgNumeric {
                 Ok(IsNull::No)
             }
             Self::NaN => {
-                out.extend_from_slice(&0u16.to_be_bytes());
-                out.extend_from_slice(&0i16.to_be_bytes());
-                out.extend_from_slice(&SIGN_NAN.to_be_bytes());
-                out.extend_from_slice(&0u16.to_be_bytes());
+                write_special_numeric(SIGN_NAN, out);
                 Ok(IsNull::No)
             }
             Self::PosInfinity => {
-                out.extend_from_slice(&0u16.to_be_bytes());
-                out.extend_from_slice(&0i16.to_be_bytes());
-                out.extend_from_slice(&SIGN_POS_INF.to_be_bytes());
-                out.extend_from_slice(&0u16.to_be_bytes());
+                write_special_numeric(SIGN_POS_INF, out);
                 Ok(IsNull::No)
             }
             Self::NegInfinity => {
-                out.extend_from_slice(&0u16.to_be_bytes());
-                out.extend_from_slice(&0i16.to_be_bytes());
-                out.extend_from_slice(&SIGN_NEG_INF.to_be_bytes());
-                out.extend_from_slice(&0u16.to_be_bytes());
+                write_special_numeric(SIGN_NEG_INF, out);
                 Ok(IsNull::No)
             }
         }

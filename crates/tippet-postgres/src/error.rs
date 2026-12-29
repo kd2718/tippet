@@ -18,6 +18,9 @@ pub enum PostgresError {
         reason: String,
     },
 
+    #[error("date value {date} is out of Arrow Date32 range")]
+    DateOutOfRange { date: String },
+
     #[error("failed to decode column '{column}' (index {index}): {source}")]
     RowDecode {
         column: String,

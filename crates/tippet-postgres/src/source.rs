@@ -4,17 +4,18 @@ use std::task::{Context, Poll};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use futures_core::Stream;
+use serde_json::Value;
 use tippet_core::{Error, ExtractOptions, RecordBatch, RecordBatchStream, Result, Source};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_postgres::Statement;
+use tokio_postgres::{Portal, Statement, Transaction};
 
 use crate::config::PostgresSourceConfig;
 use crate::connection::PostgresConnection;
 use crate::convert::rows_to_record_batch;
 use crate::error::PostgresError;
 use crate::query::{PgCursorParam, build_base_sql, wrap_sql_with_text_casts};
-use crate::types::{ColumnSpec, build_arrow_schema};
+use crate::types::{ColumnSpec, SchemaPlan, build_arrow_schema};
 
 /// PostgreSQL `Source` that discovers column names and OIDs dynamically via `prepare`
 /// and streams bounded Arrow `RecordBatch` chunks via `query_portal` inside a
@@ -44,6 +45,50 @@ fn statement_columns(stmt: &Statement) -> Vec<ColumnSpec> {
         .iter()
         .map(|c| ColumnSpec::new(c.name(), c.type_().clone()))
         .collect()
+}
+
+async fn prepare_plan(
+    tx: &Transaction<'_>,
+    base_sql: &str,
+    config: &PostgresSourceConfig,
+    reprepare_text_casts: bool,
+) -> std::result::Result<(SchemaPlan, Statement), PostgresError> {
+    let initial_stmt = tx.prepare(base_sql).await?;
+    let cols = statement_columns(&initial_stmt);
+    let plan = build_arrow_schema(&cols, config.unknown_types)?;
+
+    if plan.has_text_cast_columns() {
+        let wrapped_sql = wrap_sql_with_text_casts(base_sql, &plan)?;
+        if reprepare_text_casts {
+            let exec_stmt = tx.prepare(&wrapped_sql).await?;
+            return Ok((plan, exec_stmt));
+        }
+    }
+
+    Ok((plan, initial_stmt))
+}
+
+async fn bind_portal(
+    tx: &Transaction<'_>,
+    stmt: &Statement,
+    config: &PostgresSourceConfig,
+    prior_cursor_value: Option<&Value>,
+) -> std::result::Result<Portal, PostgresError> {
+    match stmt.params() {
+        [] => Ok(tx.bind(stmt, &[]).await?),
+        [param_type] => {
+            let col_label = config.cursor_column.as_deref().unwrap_or("$1");
+            let param = match prior_cursor_value {
+                Some(val) => PgCursorParam::from_json(col_label, val, param_type)?,
+                None => PgCursorParam::Null,
+            };
+            Ok(tx.bind(stmt, &[&param]).await?)
+        }
+        params => Err(PostgresError::Config(format!(
+            "query expects {} parameters, but Tippet supports at most 1 cursor parameter ($1)",
+            params.len()
+        ))),
+    }
 }
 
 /// Stream wrapper that aborts the background portal task if dropped before completion.
@@ -80,13 +125,7 @@ impl Source for PostgresSource {
             .await
             .map_err(PostgresError::from)?;
 
-        let stmt = tx.prepare(&base_sql).await.map_err(PostgresError::from)?;
-        let cols = statement_columns(&stmt);
-        let plan = build_arrow_schema(&cols, self.config.unknown_types)?;
-        if plan.has_text_cast_columns() {
-            let _ = wrap_sql_with_text_casts(&base_sql, &plan)?;
-        }
-
+        let (plan, _stmt) = prepare_plan(&tx, &base_sql, &self.config, false).await?;
         tx.commit().await.map_err(PostgresError::from)?;
         Ok(plan.schema())
     }
@@ -131,76 +170,17 @@ impl Source for PostgresSource {
                 }
             };
 
-            let initial_stmt = match tx.prepare(&base_sql).await {
-                Ok(s) => s,
+            let setup: std::result::Result<(SchemaPlan, Portal), PostgresError> = async {
+                let (plan, exec_stmt) = prepare_plan(&tx, &base_sql, &config, true).await?;
+                let portal =
+                    bind_portal(&tx, &exec_stmt, &config, prior_cursor_value.as_ref()).await?;
+                Ok((plan, portal))
+            }
+            .await;
+
+            let (plan, portal) = match setup {
+                Ok(pair) => pair,
                 Err(err) => {
-                    let _ = ready_tx.send(Err(PostgresError::from(err).into()));
-                    return;
-                }
-            };
-
-            let cols = statement_columns(&initial_stmt);
-            let plan = match build_arrow_schema(&cols, config.unknown_types) {
-                Ok(p) => p,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err.into()));
-                    return;
-                }
-            };
-
-            let exec_stmt = if plan.has_text_cast_columns() {
-                let wrapped_sql = match wrap_sql_with_text_casts(&base_sql, &plan) {
-                    Ok(sql) => sql,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.into()));
-                        return;
-                    }
-                };
-                match tx.prepare(&wrapped_sql).await {
-                    Ok(s) => s,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(PostgresError::from(err).into()));
-                        return;
-                    }
-                }
-            } else {
-                initial_stmt
-            };
-
-            let portal = match exec_stmt.params() {
-                [] => match tx.bind(&exec_stmt, &[]).await {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(PostgresError::from(err).into()));
-                        return;
-                    }
-                },
-                [param_type] => {
-                    let col_label = config.cursor_column.as_deref().unwrap_or("$1");
-                    let param = match prior_cursor_value {
-                        Some(ref val) => match PgCursorParam::from_json(col_label, val, param_type)
-                        {
-                            Ok(p) => p,
-                            Err(err) => {
-                                let _ = ready_tx.send(Err(err.into()));
-                                return;
-                            }
-                        },
-                        None => PgCursorParam::Null,
-                    };
-                    match tx.bind(&exec_stmt, &[&param]).await {
-                        Ok(p) => p,
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(PostgresError::from(err).into()));
-                            return;
-                        }
-                    }
-                }
-                params => {
-                    let err = PostgresError::Config(format!(
-                        "query expects {} parameters, but Tippet supports at most 1 cursor parameter ($1)",
-                        params.len()
-                    ));
                     let _ = ready_tx.send(Err(err.into()));
                     return;
                 }

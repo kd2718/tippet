@@ -329,5 +329,80 @@ fn pg_numeric_parse_str_round_trips_through_wire_format_and_decimal128() {
     }
 }
 
+fn encode_pg_1d_array(elem_oid: u32, elements: &[Option<&[u8]>]) -> Vec<u8> {
+    let has_nulls: i32 = if elements.iter().any(Option::is_none) { 1 } else { 0 };
+    let mut buf = Vec::new();
+    if elements.is_empty() {
+        // 0-dimensional empty PostgreSQL array
+        buf.extend_from_slice(&0i32.to_be_bytes()); // ndim = 0
+        buf.extend_from_slice(&0i32.to_be_bytes()); // has_null = 0
+        buf.extend_from_slice(&elem_oid.to_be_bytes());
+        return buf;
+    }
+    buf.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+    buf.extend_from_slice(&has_nulls.to_be_bytes());
+    buf.extend_from_slice(&elem_oid.to_be_bytes());
+    buf.extend_from_slice(&(elements.len() as i32).to_be_bytes()); // dim len
+    buf.extend_from_slice(&1i32.to_be_bytes()); // lower bound
+    for elem in elements {
+        match elem {
+            Some(bytes) => {
+                buf.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                buf.extend_from_slice(bytes);
+            }
+            None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+        }
+    }
+    buf
+}
+
+#[test]
+fn pg_array_wire_decoding_handles_null_elements_and_empty_arrays() {
+    // NUMERIC[] with [123.45, NULL, -0.0005]
+    let n1 = encode_pg_numeric(0, 0x0000, 2, &[123, 4500]);
+    let n2 = encode_pg_numeric(-1, 0x4000, 4, &[5]);
+    let raw_num_arr = encode_pg_1d_array(
+        Type::NUMERIC.oid(),
+        &[Some(&n1), None, Some(&n2)],
+    );
+    let decoded_nums =
+        Vec::<Option<PgNumeric>>::from_sql(&Type::NUMERIC_ARRAY, &raw_num_arr).unwrap();
+    assert_eq!(decoded_nums.len(), 3);
+    assert_eq!(
+        decoded_nums[0]
+            .as_ref()
+            .unwrap()
+            .to_decimal128("amounts", DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE)
+            .unwrap(),
+        1_234_500_000_000i128
+    );
+    assert!(decoded_nums[1].is_none());
+    assert_eq!(
+        decoded_nums[2]
+            .as_ref()
+            .unwrap()
+            .to_decimal128("amounts", DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE)
+            .unwrap(),
+        -5_000_000i128
+    );
+
+    // Empty JSONB[]
+    let raw_empty = encode_pg_1d_array(Type::JSONB.oid(), &[]);
+    let decoded_empty =
+        Vec::<Option<PgJsonText>>::from_sql(&Type::JSONB_ARRAY, &raw_empty).unwrap();
+    assert!(decoded_empty.is_empty());
+
+    // JSONB[] with embedded NULL
+    let mut j1 = vec![1u8];
+    j1.extend_from_slice(br#"{"k":1}"#);
+    let raw_jsonb_arr = encode_pg_1d_array(Type::JSONB.oid(), &[None, Some(&j1)]);
+    let decoded_jsonb =
+        Vec::<Option<PgJsonText>>::from_sql(&Type::JSONB_ARRAY, &raw_jsonb_arr).unwrap();
+    assert_eq!(decoded_jsonb.len(), 2);
+    assert!(decoded_jsonb[0].is_none());
+    assert_eq!(decoded_jsonb[1].as_ref().unwrap().as_str(), r#"{"k":1}"#);
+}
+
+
 
 

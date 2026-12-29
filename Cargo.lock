@@ -942,8 +942,6 @@ dependencies = [
  "chrono",
  "fallible-iterator",
  "postgres-protocol",
- "serde_core",
- "serde_json",
  "uuid",
 ]
 

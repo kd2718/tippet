@@ -5,7 +5,7 @@ use tippet_postgres::{
     PostgresSourceConfig, UnknownTypePolicy, build_arrow_schema, build_base_sql,
     wrap_sql_with_text_casts,
 };
-use tokio_postgres::types::{Kind, Type};
+use tokio_postgres::types::{IsNull, Kind, ToSql, Type, private::BytesMut};
 
 #[test]
 fn table_mode_generates_quoted_select_without_cursor() {
@@ -84,8 +84,13 @@ fn wrap_sql_with_text_casts_casts_only_unknown_columns() {
     let wrapped = wrap_sql_with_text_casts(r#"SELECT * FROM "film""#, &plan).unwrap();
     assert_eq!(
         wrapped,
-        r#"SELECT "film_id", "rating"::text AS "rating", "title" FROM (SELECT * FROM "film") AS _tippet_src"#
+        "SELECT \"film_id\", \"rating\"::text AS \"rating\", \"title\" FROM (\nSELECT * FROM \"film\"\n) AS _tippet_src"
     );
+
+    // Trailing SQL line comments must not swallow the closing subquery parenthesis.
+    let commented =
+        wrap_sql_with_text_casts("SELECT * FROM film -- latest films", &plan).unwrap();
+    assert!(commented.ends_with("SELECT * FROM film -- latest films\n) AS _tippet_src"));
 }
 
 #[test]
@@ -162,6 +167,25 @@ fn cursor_param_rejects_mismatched_json_and_pg_type() {
     let err = PgCursorParam::from_json("id", &json!(100_000), &Type::INT2)
         .expect_err("overflowing i16 should fail for INT2");
     assert!(matches!(err, PostgresError::CursorBinding { .. }));
+
+    let err = PgCursorParam::from_json("score", &json!(1e40), &Type::FLOAT4)
+        .expect_err("overflowing f32 should fail for FLOAT4");
+    assert!(matches!(err, PostgresError::CursorBinding { .. }));
+}
+
+#[test]
+fn cursor_param_null_binds_as_sql_null_for_any_pg_type() {
+    let mut buf = BytesMut::new();
+    let is_null = PgCursorParam::Null
+        .to_sql(&Type::TIMESTAMPTZ, &mut buf)
+        .unwrap();
+    assert!(matches!(is_null, IsNull::Yes));
+    assert!(buf.is_empty());
+
+    let custom = Type::new("custom_t".into(), 99_600, Kind::Simple, "public".into());
+    assert!(PgCursorParam::accepts(&custom));
+    let is_null = PgCursorParam::Null.to_sql(&custom, &mut buf).unwrap();
+    assert!(matches!(is_null, IsNull::Yes));
 }
 
 #[test]
