@@ -101,10 +101,14 @@ impl Pipeline {
         let (tx, mut rx) = mpsc::channel(self.config.buffer_size);
 
         let producer = AbortOnDrop::new(tokio::spawn(async move {
-            while let Some(item) = stream.next().await {
-                let batch = item?;
-                if tx.send(batch).await.is_err() {
+            loop {
+                let Ok(permit) = tx.reserve().await else {
                     break;
+                };
+                match stream.next().await {
+                    Some(Ok(batch)) => permit.send(batch),
+                    Some(Err(err)) => return Err(err),
+                    None => break,
                 }
             }
             Ok::<(), Error>(())

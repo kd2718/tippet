@@ -261,14 +261,22 @@ async fn applies_backpressure_when_sink_is_slow() {
         .expect("sink should receive first batch")
         .expect("entered channel should not close");
 
-    // Give the producer task time to fill the bounded channel and block on send.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Wait until the producer has filled the bounded channel (1 in sink + 2 buffered).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while emitted.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("producer should fill bounded channel while sink is blocked");
+
+    // Yield briefly and confirm backpressure prevents emitting past 1 (in sink) + buffer_size (2).
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let emitted_while_blocked = emitted.load(Ordering::SeqCst);
-    // 1 batch in sink + 2 buffered in channel + at most 1 awaiting tx.send().
-    assert!(
-        (3..=4).contains(&emitted_while_blocked),
-        "expected bounded backpressure (3..=4 emitted while blocked), got {emitted_while_blocked}"
+    assert_eq!(
+        emitted_while_blocked, 3,
+        "expected strict backpressure (1 in sink + 2 buffered = 3 emitted), got {emitted_while_blocked}"
     );
     assert_eq!(received_count.load(Ordering::SeqCst), 0);
 
