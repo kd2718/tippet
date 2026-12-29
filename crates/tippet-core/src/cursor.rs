@@ -216,120 +216,74 @@ fn timestamp_to_utc(value: i64, unit: TimeUnit) -> Result<DateTime<Utc>> {
     dt.ok_or_else(|| Error::config(format!("out-of-range timestamp value: {value}")))
 }
 
+fn max_finite_float(iter: impl Iterator<Item = f64>) -> Result<Option<CursorScalar>> {
+    let mut best: Option<f64> = None;
+    for v in iter {
+        if !v.is_finite() {
+            return Err(Error::config(format!(
+                "non-finite float value in cursor column: {v}"
+            )));
+        }
+        best = Some(match best {
+            Some(cur) if cur.total_cmp(&v) != Ordering::Less => cur,
+            _ => v,
+        });
+    }
+    Ok(best.map(CursorScalar::Float))
+}
+
+macro_rules! downcast_max {
+    ($array:expr, $arr_ty:ty) => {
+        $array
+            .as_any()
+            .downcast_ref::<$arr_ty>()
+            .expect("Arrow array data_type must match concrete type")
+            .iter()
+            .flatten()
+            .max()
+    };
+}
+
 fn max_in_array(array: &dyn Array) -> Result<Option<CursorScalar>> {
     if array.is_empty() || array.null_count() == array.len() {
         return Ok(None);
     }
 
     match array.data_type() {
-        DataType::Int8 => {
-            let arr = array.as_any().downcast_ref::<Int8Array>().unwrap();
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(|v| CursorScalar::Int(v as i64)))
-        }
+        DataType::Int8 => Ok(downcast_max!(array, Int8Array).map(|v| CursorScalar::Int(v as i64))),
         DataType::Int16 => {
-            let arr = array.as_any().downcast_ref::<Int16Array>().unwrap();
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(|v| CursorScalar::Int(v as i64)))
+            Ok(downcast_max!(array, Int16Array).map(|v| CursorScalar::Int(v as i64)))
         }
         DataType::Int32 => {
-            let arr = array.as_any().downcast_ref::<Int32Array>().unwrap();
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(|v| CursorScalar::Int(v as i64)))
+            Ok(downcast_max!(array, Int32Array).map(|v| CursorScalar::Int(v as i64)))
         }
-        DataType::Int64 => {
-            let arr = array.as_any().downcast_ref::<Int64Array>().unwrap();
-            Ok(arr.iter().flatten().max().map(CursorScalar::Int))
-        }
+        DataType::Int64 => Ok(downcast_max!(array, Int64Array).map(CursorScalar::Int)),
         DataType::UInt8 => {
-            let arr = array.as_any().downcast_ref::<UInt8Array>().unwrap();
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(|v| CursorScalar::UInt(v as u64)))
+            Ok(downcast_max!(array, UInt8Array).map(|v| CursorScalar::UInt(v as u64)))
         }
         DataType::UInt16 => {
-            let arr = array.as_any().downcast_ref::<UInt16Array>().unwrap();
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(|v| CursorScalar::UInt(v as u64)))
+            Ok(downcast_max!(array, UInt16Array).map(|v| CursorScalar::UInt(v as u64)))
         }
         DataType::UInt32 => {
-            let arr = array.as_any().downcast_ref::<UInt32Array>().unwrap();
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(|v| CursorScalar::UInt(v as u64)))
+            Ok(downcast_max!(array, UInt32Array).map(|v| CursorScalar::UInt(v as u64)))
         }
-        DataType::UInt64 => {
-            let arr = array.as_any().downcast_ref::<UInt64Array>().unwrap();
-            Ok(arr.iter().flatten().max().map(CursorScalar::UInt))
-        }
+        DataType::UInt64 => Ok(downcast_max!(array, UInt64Array).map(CursorScalar::UInt)),
         DataType::Float32 => {
             let arr = array.as_any().downcast_ref::<Float32Array>().unwrap();
-            let mut best: Option<f64> = None;
-            for v in arr.iter().flatten() {
-                if !v.is_finite() {
-                    return Err(Error::config(format!(
-                        "non-finite float value in cursor column: {v}"
-                    )));
-                }
-                let vf = v as f64;
-                best = Some(match best {
-                    Some(cur) if cur.total_cmp(&vf) != Ordering::Less => cur,
-                    _ => vf,
-                });
-            }
-            Ok(best.map(CursorScalar::Float))
+            max_finite_float(arr.iter().flatten().map(f64::from))
         }
         DataType::Float64 => {
             let arr = array.as_any().downcast_ref::<Float64Array>().unwrap();
-            let mut best: Option<f64> = None;
-            for v in arr.iter().flatten() {
-                if !v.is_finite() {
-                    return Err(Error::config(format!(
-                        "non-finite float value in cursor column: {v}"
-                    )));
-                }
-                best = Some(match best {
-                    Some(cur) if cur.total_cmp(&v) != Ordering::Less => cur,
-                    _ => v,
-                });
-            }
-            Ok(best.map(CursorScalar::Float))
+            max_finite_float(arr.iter().flatten())
         }
         DataType::Utf8 => {
-            let arr = array.as_any().downcast_ref::<StringArray>().unwrap();
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(|s| CursorScalar::Utf8(s.to_string())))
+            Ok(downcast_max!(array, StringArray).map(|s| CursorScalar::Utf8(s.to_string())))
         }
         DataType::LargeUtf8 => {
-            let arr = array.as_any().downcast_ref::<LargeStringArray>().unwrap();
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(|s| CursorScalar::Utf8(s.to_string())))
+            Ok(downcast_max!(array, LargeStringArray).map(|s| CursorScalar::Utf8(s.to_string())))
         }
         DataType::Date32 => {
-            let arr = array.as_any().downcast_ref::<Date32Array>().unwrap();
-            let Some(days) = arr.iter().flatten().max() else {
+            let Some(days) = downcast_max!(array, Date32Array) else {
                 return Ok(None);
             };
             let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
@@ -339,8 +293,7 @@ fn max_in_array(array: &dyn Array) -> Result<Option<CursorScalar>> {
             Ok(Some(CursorScalar::Date(date)))
         }
         DataType::Date64 => {
-            let arr = array.as_any().downcast_ref::<Date64Array>().unwrap();
-            let Some(ms) = arr.iter().flatten().max() else {
+            let Some(ms) = downcast_max!(array, Date64Array) else {
                 return Ok(None);
             };
             let dt = DateTime::from_timestamp_millis(ms)
@@ -349,34 +302,10 @@ fn max_in_array(array: &dyn Array) -> Result<Option<CursorScalar>> {
         }
         DataType::Timestamp(unit, tz) => {
             let raw_max = match unit {
-                TimeUnit::Second => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .unwrap()
-                    .iter()
-                    .flatten()
-                    .max(),
-                TimeUnit::Millisecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .unwrap()
-                    .iter()
-                    .flatten()
-                    .max(),
-                TimeUnit::Microsecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .unwrap()
-                    .iter()
-                    .flatten()
-                    .max(),
-                TimeUnit::Nanosecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .unwrap()
-                    .iter()
-                    .flatten()
-                    .max(),
+                TimeUnit::Second => downcast_max!(array, TimestampSecondArray),
+                TimeUnit::Millisecond => downcast_max!(array, TimestampMillisecondArray),
+                TimeUnit::Microsecond => downcast_max!(array, TimestampMicrosecondArray),
+                TimeUnit::Nanosecond => downcast_max!(array, TimestampNanosecondArray),
             };
             let Some(raw) = raw_max else {
                 return Ok(None);
@@ -389,11 +318,12 @@ fn max_in_array(array: &dyn Array) -> Result<Option<CursorScalar>> {
             }
         }
         DataType::Decimal128(_, scale) => {
-            let arr = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
-            Ok(arr.iter().flatten().max().map(|v| CursorScalar::Decimal {
-                value: v,
-                scale: *scale,
-            }))
+            Ok(
+                downcast_max!(array, Decimal128Array).map(|v| CursorScalar::Decimal {
+                    value: v,
+                    scale: *scale,
+                }),
+            )
         }
         other => Err(Error::config(format!(
             "unsupported cursor_column data type: {other}"
@@ -412,7 +342,7 @@ pub(crate) struct CursorTracker {
 }
 
 impl CursorTracker {
-    pub(crate) fn new(column: String, schema: &Schema, prior_value: Option<Value>) -> Result<Self> {
+    pub(crate) fn new(column: String, schema: &Schema) -> Result<Self> {
         let idx = schema.index_of(&column).map_err(|_| {
             Error::config(format!(
                 "cursor_column '{column}' not found in source schema"
@@ -425,17 +355,33 @@ impl CursorTracker {
             )));
         }
 
-        let prior_scalar = prior_value
-            .as_ref()
-            .and_then(|v| CursorScalar::from_json(v, &data_type));
-
         Ok(Self {
             column,
             data_type,
-            prior_value,
-            prior_scalar,
+            prior_value: None,
+            prior_scalar: None,
             observed_max: None,
         })
+    }
+
+    pub(crate) fn seed_prior(&mut self, prior_value: Option<Value>) -> Result<()> {
+        match prior_value {
+            Some(v) => {
+                let parsed = CursorScalar::from_json(&v, &self.data_type).ok_or_else(|| {
+                    Error::config(format!(
+                        "persisted cursor_value {v} is incompatible with cursor_column '{}' of type {}",
+                        self.column, self.data_type
+                    ))
+                })?;
+                self.prior_value = Some(v);
+                self.prior_scalar = Some(parsed);
+            }
+            None => {
+                self.prior_value = None;
+                self.prior_scalar = None;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn observe_batch(&mut self, batch: &RecordBatch) -> Result<()> {

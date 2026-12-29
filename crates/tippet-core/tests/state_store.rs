@@ -3,7 +3,9 @@ use std::sync::Arc;
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 use tempfile::TempDir;
-use tippet_core::{Cursor, Error, FileStateStore, NoopStateStore, StateStore};
+use tippet_core::{
+    Cursor, Error, FileStateStore, NoopStateStore, StateBackend, StateConfig, StateStore,
+};
 
 fn sample_cursor(pipeline_id: &str, secs: i64, value: Option<serde_json::Value>) -> Cursor {
     Cursor {
@@ -123,4 +125,60 @@ async fn file_state_store_handles_concurrent_writes_without_losing_updates() {
             .expect("pipeline cursor should be persisted");
         assert_eq!(loaded.cursor_value, Some(json!(i)));
     }
+}
+
+#[tokio::test]
+async fn separate_file_state_store_instances_on_same_path_synchronize_writes() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("shared.json");
+
+    let mut handles = Vec::new();
+    for i in 0..16i64 {
+        let path = state_path.clone();
+        handles.push(tokio::spawn(async move {
+            let store = FileStateStore::new(path);
+            let cursor = sample_cursor(&format!("pipe_{i}"), 1_700_000_000 + i, Some(json!(i)));
+            store.set(&cursor).await.unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    let verifier = FileStateStore::new(&state_path);
+    for i in 0..16i64 {
+        let loaded = verifier
+            .get(&format!("pipe_{i}"))
+            .await
+            .unwrap()
+            .expect("pipeline cursor from separate store instance should be preserved");
+        assert_eq!(loaded.cursor_value, Some(json!(i)));
+    }
+}
+
+#[test]
+fn state_config_serializes_clean_backend_tag() {
+    let cfg = StateConfig::enabled("orders")
+        .with_cursor_column("id")
+        .with_file_path("/tmp/state.json");
+    let json_val = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(json_val["backend"]["type"], "file");
+    assert_eq!(json_val["backend"]["path"], "/tmp/state.json");
+    assert_eq!(
+        serde_json::from_value::<StateConfig>(json_val).unwrap(),
+        cfg
+    );
+
+    let none_cfg = StateConfig::none();
+    let none_val = serde_json::to_value(&none_cfg).unwrap();
+    assert_eq!(none_val["backend"]["type"], "none");
+    assert_eq!(
+        serde_json::from_value::<StateConfig>(none_val).unwrap(),
+        StateConfig {
+            enabled: false,
+            pipeline_id: None,
+            cursor_column: None,
+            backend: StateBackend::None,
+        }
+    );
 }

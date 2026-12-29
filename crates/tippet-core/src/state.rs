@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -26,9 +27,41 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// Process-wide per-path lock registry so separate `FileStateStore` instances
+/// targeting the same file synchronize read-modify-write updates.
+fn lock_for_path(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = normalize_lock_key(path);
+    let registry = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+fn normalize_lock_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
+    {
+        return canon_parent.join(name);
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Configured **State Store** backend for a `Pipeline`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "backend", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateBackend {
     /// Explicitly disables state persistence (`none`).
     None,
@@ -107,6 +140,42 @@ impl StateConfig {
     pub fn is_active(&self) -> bool {
         self.enabled && !matches!(self.backend, StateBackend::None)
     }
+
+    /// Validate active state configuration and return `(pipeline_id, cursor_column)`.
+    pub(crate) fn validate_active(&self) -> Result<Option<(String, Option<String>)>> {
+        if !self.is_active() {
+            return Ok(None);
+        }
+
+        let pipeline_id = match self.pipeline_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => id.to_string(),
+            _ => {
+                return Err(Error::config(
+                    "state.pipeline_id must be set and non-empty when state tracking is enabled",
+                ));
+            }
+        };
+
+        let cursor_column = match self.cursor_column.as_deref() {
+            Some(col) if col.trim().is_empty() => {
+                return Err(Error::config(
+                    "state.cursor_column must not be empty when specified",
+                ));
+            }
+            Some(col) => Some(col.to_string()),
+            None => None,
+        };
+
+        Ok(Some((pipeline_id, cursor_column)))
+    }
+
+    /// Construct the default `StateStore` for this configuration's backend.
+    pub(crate) fn default_store(&self) -> Arc<dyn StateStore> {
+        match &self.backend {
+            StateBackend::File { path } => Arc::new(FileStateStore::new(path)),
+            StateBackend::None => Arc::new(NoopStateStore),
+        }
+    }
 }
 
 /// No-op `StateStore` backend (`none`) that never reads or persists state.
@@ -127,20 +196,19 @@ impl StateStore for NoopStateStore {
 /// Local JSON file `StateStore` backend (`file`) with atomic read/write updates.
 ///
 /// Stores a JSON object mapping `pipeline_id` to its `Cursor` record and writes
-/// updates via a sibling temporary file + atomic rename so readers never observe
-/// partial or corrupted state.
+/// updates via a sibling temporary file + atomic rename so concurrent readers
+/// never observe partial or corrupted state.
 #[derive(Debug)]
 pub struct FileStateStore {
     path: PathBuf,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl FileStateStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            lock: Mutex::new(()),
-        }
+        let path = path.into();
+        let lock = lock_for_path(&path);
+        Self { path, lock }
     }
 
     pub fn path(&self) -> &Path {

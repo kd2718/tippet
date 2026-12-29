@@ -415,6 +415,30 @@ async fn empty_run_and_lower_values_do_not_regress_prior_cursor() {
     assert!(cursor3.last_extracted_at > cursor2.last_extracted_at);
 }
 
+async fn run_single_batch_cursor(
+    schema: SchemaRef,
+    batch: RecordBatch,
+    pipeline_id: &str,
+    cursor_column: &str,
+    state_path: std::path::PathBuf,
+) -> Option<serde_json::Value> {
+    let (src, _) = RecordingSource::new(schema, vec![batch]);
+    let (sink, _) = FakeSink::new();
+    let cfg = PipelineConfig {
+        state: StateConfig::enabled(pipeline_id)
+            .with_cursor_column(cursor_column)
+            .with_file_path(state_path),
+        ..Default::default()
+    };
+    Pipeline::new(Box::new(src), Box::new(sink), cfg)
+        .run()
+        .await
+        .unwrap()
+        .cursor
+        .unwrap()
+        .cursor_value
+}
+
 #[tokio::test]
 async fn tracks_max_for_string_timestamp_date_and_decimal_cursor_columns() {
     let dir = TempDir::new().unwrap();
@@ -431,21 +455,17 @@ async fn tracks_max_for_string_timestamp_date_and_decimal_cursor_columns() {
         ]))],
     )
     .unwrap();
-    let (src, _) = RecordingSource::new(str_schema, vec![str_batch]);
-    let (sink, _) = FakeSink::new();
-    let cfg = PipelineConfig {
-        state: StateConfig::enabled("p_str")
-            .with_cursor_column("key")
-            .with_file_path(dir.path().join("str.json")),
-        ..Default::default()
-    };
-    let c = Pipeline::new(Box::new(src), Box::new(sink), cfg)
-        .run()
-        .await
-        .unwrap()
-        .cursor
-        .unwrap();
-    assert_eq!(c.cursor_value, Some(json!("2026-01-10")));
+    assert_eq!(
+        run_single_batch_cursor(
+            str_schema,
+            str_batch,
+            "p_str",
+            "key",
+            dir.path().join("str.json")
+        )
+        .await,
+        Some(json!("2026-01-10"))
+    );
 
     // 2. Timestamp(Microsecond, Some("UTC"))
     let ts_schema = Arc::new(Schema::new(vec![Field::new(
@@ -462,21 +482,17 @@ async fn tracks_max_for_string_timestamp_date_and_decimal_cursor_columns() {
     ])
     .with_timezone("UTC");
     let ts_batch = RecordBatch::try_new(Arc::clone(&ts_schema), vec![Arc::new(ts_array)]).unwrap();
-    let (src, _) = RecordingSource::new(ts_schema, vec![ts_batch]);
-    let (sink, _) = FakeSink::new();
-    let cfg = PipelineConfig {
-        state: StateConfig::enabled("p_ts")
-            .with_cursor_column("updated_at")
-            .with_file_path(dir.path().join("ts.json")),
-        ..Default::default()
-    };
-    let c = Pipeline::new(Box::new(src), Box::new(sink), cfg)
-        .run()
-        .await
-        .unwrap()
-        .cursor
-        .unwrap();
-    assert_eq!(c.cursor_value, Some(json!("2026-01-01T00:00:02.500000Z")));
+    assert_eq!(
+        run_single_batch_cursor(
+            ts_schema,
+            ts_batch,
+            "p_ts",
+            "updated_at",
+            dir.path().join("ts.json")
+        )
+        .await,
+        Some(json!("2026-01-01T00:00:02.500000Z"))
+    );
 
     // 3. Date32 (days since 1970-01-01: 20454 = 2026-01-01, 20460 = 2026-01-07)
     let date_schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, true)]));
@@ -489,21 +505,17 @@ async fn tracks_max_for_string_timestamp_date_and_decimal_cursor_columns() {
         ]))],
     )
     .unwrap();
-    let (src, _) = RecordingSource::new(date_schema, vec![date_batch]);
-    let (sink, _) = FakeSink::new();
-    let cfg = PipelineConfig {
-        state: StateConfig::enabled("p_date")
-            .with_cursor_column("d")
-            .with_file_path(dir.path().join("date.json")),
-        ..Default::default()
-    };
-    let c = Pipeline::new(Box::new(src), Box::new(sink), cfg)
-        .run()
-        .await
-        .unwrap()
-        .cursor
-        .unwrap();
-    assert_eq!(c.cursor_value, Some(json!("2026-01-07")));
+    assert_eq!(
+        run_single_batch_cursor(
+            date_schema,
+            date_batch,
+            "p_date",
+            "d",
+            dir.path().join("date.json")
+        )
+        .await,
+        Some(json!("2026-01-07"))
+    );
 
     // 4. Decimal128(10, 2)
     let dec_schema = Arc::new(Schema::new(vec![Field::new(
@@ -516,21 +528,61 @@ async fn tracks_max_for_string_timestamp_date_and_decimal_cursor_columns() {
         .unwrap();
     let dec_batch =
         RecordBatch::try_new(Arc::clone(&dec_schema), vec![Arc::new(dec_array)]).unwrap();
-    let (src, _) = RecordingSource::new(dec_schema, vec![dec_batch]);
-    let (sink, _) = FakeSink::new();
-    let cfg = PipelineConfig {
-        state: StateConfig::enabled("p_dec")
-            .with_cursor_column("seq")
-            .with_file_path(dir.path().join("dec.json")),
+    assert_eq!(
+        run_single_batch_cursor(
+            dec_schema,
+            dec_batch,
+            "p_dec",
+            "seq",
+            dir.path().join("dec.json")
+        )
+        .await,
+        Some(json!("100.25"))
+    );
+}
+
+#[tokio::test]
+async fn incompatible_prior_cursor_value_fails_instead_of_silently_overwriting() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("state.json");
+    let store = FileStateStore::new(&state_path);
+
+    let bad_prior = Cursor {
+        pipeline_id: "orders".to_string(),
+        last_extracted_at: Utc::now(),
+        cursor_value: Some(json!("not-an-integer")),
+    };
+    store.set(&bad_prior).await.unwrap();
+
+    let (source, observed) = RecordingSource::new(int_schema(), vec![make_int_batch(&[1])]);
+    let (sink, sink_state) = FakeSink::new();
+    let config = PipelineConfig {
+        state: StateConfig::enabled("orders")
+            .with_cursor_column("id")
+            .with_file_path(&state_path),
         ..Default::default()
     };
-    let c = Pipeline::new(Box::new(src), Box::new(sink), cfg)
+
+    let err = Pipeline::new(Box::new(source), Box::new(sink), config)
         .run()
         .await
-        .unwrap()
-        .cursor
-        .unwrap();
-    assert_eq!(c.cursor_value, Some(json!("100.25")));
+        .expect_err("type-mismatched prior cursor_value should fail");
+
+    assert!(
+        matches!(err, Error::Config(_)),
+        "expected Error::Config, got {err:?}"
+    );
+    assert_eq!(
+        *observed.lock().unwrap(),
+        None,
+        "extract must not be called"
+    );
+    assert!(!sink_state.finished.load(Ordering::SeqCst));
+    assert_eq!(
+        store.get("orders").await.unwrap(),
+        Some(bad_prior),
+        "persisted state must remain untouched"
+    );
 }
 
 #[tokio::test]

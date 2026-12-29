@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use crate::cursor::{Cursor, CursorTracker};
 use crate::error::{Error, Result};
 use crate::metadata::{ExtractionMetadataConfig, MetadataDecorator};
-use crate::state::{FileStateStore, StateBackend, StateConfig};
+use crate::state::StateConfig;
 use crate::traits::{ExtractOptions, Sink, Source, StateStore};
 
 /// Default number of rows per `RecordBatch` requested from a `Source`.
@@ -75,6 +75,12 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+struct StateContext {
+    pipeline_id: String,
+    cursor_column: Option<String>,
+    store: Arc<dyn StateStore>,
+}
+
 /// Streams Arrow `RecordBatch`es concurrently from one `Source` to one `Sink`
 /// over a bounded async channel.
 pub struct Pipeline {
@@ -102,38 +108,21 @@ impl Pipeline {
         self
     }
 
-    fn resolve_state_context(&self) -> Result<Option<(String, Arc<dyn StateStore>)>> {
-        if !self.config.state.is_active() {
+    fn resolve_state_context(&self) -> Result<Option<StateContext>> {
+        let Some((pipeline_id, cursor_column)) = self.config.state.validate_active()? else {
             return Ok(None);
-        }
-
-        let pipeline_id = match self.config.state.pipeline_id.as_deref() {
-            Some(id) if !id.trim().is_empty() => id.to_string(),
-            _ => {
-                return Err(Error::config(
-                    "state.pipeline_id must be set and non-empty when state tracking is enabled",
-                ));
-            }
         };
 
-        if let Some(col) = self.config.state.cursor_column.as_deref()
-            && col.trim().is_empty()
-        {
-            return Err(Error::config(
-                "state.cursor_column must not be empty when specified",
-            ));
-        }
-
-        let store: Arc<dyn StateStore> = if let Some(ref injected) = self.state_store {
-            Arc::clone(injected)
-        } else {
-            match &self.config.state.backend {
-                StateBackend::File { path } => Arc::new(FileStateStore::new(path)),
-                StateBackend::None => unreachable!("is_active() excludes StateBackend::None"),
-            }
+        let store = match &self.state_store {
+            Some(injected) => Arc::clone(injected),
+            None => self.config.state.default_store(),
         };
 
-        Ok(Some((pipeline_id, store)))
+        Ok(Some(StateContext {
+            pipeline_id,
+            cursor_column,
+            store,
+        }))
     }
 
     pub async fn run(mut self) -> Result<RunSummary> {
@@ -148,38 +137,29 @@ impl Pipeline {
         let start = Instant::now();
         let run_started_at = Utc::now();
         let decorator = MetadataDecorator::for_run(&self.config.extraction_metadata)?;
-        let cursor_column = state_ctx
-            .as_ref()
-            .and_then(|_| self.config.state.cursor_column.clone());
+        let cursor_column = state_ctx.as_ref().and_then(|ctx| ctx.cursor_column.clone());
 
-        let source_schema = if decorator.is_some() || cursor_column.is_some() {
+        let mut cursor_tracker = if decorator.is_some() || cursor_column.is_some() {
             let schema = self.source.schema().await?;
             if let Some(ref dec) = decorator {
                 dec.check_schema(schema.as_ref())?;
             }
-            Some(schema)
+            match cursor_column {
+                Some(col) => Some(CursorTracker::new(col, schema.as_ref())?),
+                None => None,
+            }
         } else {
             None
         };
 
-        // Validate cursor_column against source schema before reading state or extracting.
-        if let (Some(col), Some(schema)) = (&cursor_column, &source_schema) {
-            CursorTracker::new(col.clone(), schema.as_ref(), None)?;
-        }
-
         let prior_cursor = match &state_ctx {
-            Some((pipeline_id, store)) => store.get(pipeline_id).await?,
+            Some(ctx) => ctx.store.get(&ctx.pipeline_id).await?,
             None => None,
         };
 
-        let mut cursor_tracker = match (cursor_column, &source_schema) {
-            (Some(col), Some(schema)) => Some(CursorTracker::new(
-                col,
-                schema.as_ref(),
-                prior_cursor.as_ref().and_then(|c| c.cursor_value.clone()),
-            )?),
-            _ => None,
-        };
+        if let Some(ref mut tracker) = cursor_tracker {
+            tracker.seed_prior(prior_cursor.as_ref().and_then(|c| c.cursor_value.clone()))?;
+        }
 
         let options = ExtractOptions {
             batch_size: self.config.batch_size,
@@ -239,17 +219,17 @@ impl Pipeline {
         self.sink.finish().await?;
 
         let committed_cursor = match state_ctx {
-            Some((pipeline_id, store)) => {
+            Some(ctx) => {
                 let cursor_value = match cursor_tracker {
                     Some(tracker) => tracker.finish()?,
                     None => None,
                 };
                 let cursor = Cursor {
-                    pipeline_id,
+                    pipeline_id: ctx.pipeline_id,
                     last_extracted_at: run_started_at,
                     cursor_value,
                 };
-                store.set(&cursor).await?;
+                ctx.store.set(&cursor).await?;
                 Some(cursor)
             }
             None => None,
