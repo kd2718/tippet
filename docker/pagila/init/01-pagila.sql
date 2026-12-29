@@ -1,5 +1,5 @@
 -- Pagila-compatible test schema and seed dataset for Tippet integration tests.
--- Connection URL: postgres://tippet:tippet@localhost:5432/pagila
+-- Connection URL: postgres://tippet:tippet@localhost:5433/pagila
 
 CREATE TYPE public.mpaa_rating AS ENUM (
     'G',

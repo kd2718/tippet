@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${TIPPET_PG_PASSWORD:-tippet}
       POSTGRES_DB: ${TIPPET_PG_DB:-pagila}
     ports:
-      - "${TIPPET_PG_PORT:-5432}:5432"
+      - "${TIPPET_PG_PORT:-5433}:5432"
     volumes:
       - ./docker/pagila/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
