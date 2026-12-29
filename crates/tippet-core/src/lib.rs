@@ -2,6 +2,7 @@
 
 pub mod cursor;
 pub mod error;
+pub mod metadata;
 pub mod pipeline;
 pub mod traits;
 
@@ -11,5 +12,6 @@ pub use async_trait::async_trait;
 
 pub use cursor::Cursor;
 pub use error::{Error, Result};
+pub use metadata::{EXTRACTED_AT_COLUMN, ExtractionMetadataConfig, RUN_ID_COLUMN};
 pub use pipeline::{DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, Pipeline, PipelineConfig, RunSummary};
 pub use traits::{Connector, ExtractOptions, RecordBatchStream, Sink, Source, StateStore};

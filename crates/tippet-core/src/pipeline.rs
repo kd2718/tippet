@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
+use crate::metadata::{ExtractionMetadataConfig, MetadataDecorator};
 use crate::traits::{ExtractOptions, Sink, Source};
 
 /// Default number of rows per `RecordBatch` requested from a `Source`.
@@ -18,6 +19,7 @@ pub const DEFAULT_BUFFER_SIZE: usize = 4;
 pub struct PipelineConfig {
     pub batch_size: usize,
     pub buffer_size: usize,
+    pub extraction_metadata: ExtractionMetadataConfig,
 }
 
 impl Default for PipelineConfig {
@@ -25,6 +27,7 @@ impl Default for PipelineConfig {
         Self {
             batch_size: DEFAULT_BATCH_SIZE,
             buffer_size: DEFAULT_BUFFER_SIZE,
+            extraction_metadata: ExtractionMetadataConfig::default(),
         }
     }
 }
@@ -91,6 +94,11 @@ impl Pipeline {
         }
 
         let start = Instant::now();
+        let decorator = MetadataDecorator::for_run(&self.config.extraction_metadata)?;
+        if let Some(ref dec) = decorator {
+            let source_schema = self.source.schema().await?;
+            dec.check_schema(source_schema.as_ref())?;
+        }
 
         let options = ExtractOptions {
             batch_size: self.config.batch_size,
@@ -118,6 +126,17 @@ impl Pipeline {
         let mut batches_processed: u64 = 0;
 
         while let Some(batch) = rx.recv().await {
+            let batch = match &decorator {
+                Some(dec) => match dec.decorate_batch(batch) {
+                    Ok(decorated) => decorated,
+                    Err(err) => {
+                        drop(rx);
+                        producer.abort_and_join().await;
+                        return Err(err);
+                    }
+                },
+                None => batch,
+            };
             let batch_rows = batch.num_rows() as u64;
             if let Err(err) = self.sink.write_batch(batch).await {
                 drop(rx);
