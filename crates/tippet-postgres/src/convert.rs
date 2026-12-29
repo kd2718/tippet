@@ -24,14 +24,14 @@ const UNIX_EPOCH_DATE: NaiveDate = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
 /// Raw UTF-8 JSON text decoded directly from PostgreSQL `JSON` or `JSONB` wire payloads
 /// without parsing and re-serializing through `serde_json::Value`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PgJsonText(String);
+pub(crate) struct PgJsonText(String);
 
 impl PgJsonText {
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 
-    pub fn into_string(self) -> String {
+    pub(crate) fn into_string(self) -> String {
         self.0
     }
 }
@@ -60,7 +60,7 @@ impl<'a> FromSql<'a> for PgJsonText {
 }
 
 /// Convert a `NaiveDate` to Arrow `Date32` days since 1970-01-01.
-pub fn date_to_arrow_days(date: NaiveDate) -> Result<i32, PostgresError> {
+pub(crate) fn date_to_arrow_days(date: NaiveDate) -> Result<i32, PostgresError> {
     let days = date.signed_duration_since(UNIX_EPOCH_DATE).num_days();
     i32::try_from(days).map_err(|_| PostgresError::DateOutOfRange {
         date: date.to_string(),
@@ -68,13 +68,33 @@ pub fn date_to_arrow_days(date: NaiveDate) -> Result<i32, PostgresError> {
 }
 
 /// Convert a timezone-naive PostgreSQL `TIMESTAMP` to Arrow microseconds since 1970-01-01T00:00:00.
-pub fn naive_timestamp_to_micros(dt: NaiveDateTime) -> i64 {
+pub(crate) fn naive_timestamp_to_micros(dt: NaiveDateTime) -> i64 {
     dt.and_utc().timestamp_micros()
 }
 
 /// Convert a timezone-aware PostgreSQL `TIMESTAMPTZ` to Arrow UTC microseconds since epoch.
-pub fn utc_timestamp_to_micros(dt: DateTime<Utc>) -> i64 {
+pub(crate) fn utc_timestamp_to_micros(dt: DateTime<Utc>) -> i64 {
     dt.timestamp_micros()
+}
+
+fn new_decimal_builder(capacity: Option<usize>) -> Decimal128Builder {
+    let builder = match capacity {
+        Some(cap) => Decimal128Builder::with_capacity(cap),
+        None => Decimal128Builder::new(),
+    };
+    builder.with_data_type(DataType::Decimal128(
+        DEFAULT_NUMERIC_PRECISION,
+        DEFAULT_NUMERIC_SCALE,
+    ))
+}
+
+macro_rules! append_direct_list {
+    ($ty:ty, $row:expr, $idx:expr, $name:expr, $builder:expr) => {
+        try_append_list::<$ty, _, _>($row, $idx, $name, $builder, |vals, item| {
+            vals.append_option(item);
+            Ok(())
+        })?
+    };
 }
 
 enum ColumnBuilder {
@@ -89,7 +109,9 @@ enum ColumnBuilder {
     Date32(Date32Builder),
     TimestampNaive(TimestampMicrosecondBuilder),
     TimestampUtc(TimestampMicrosecondBuilder),
+    Uuid(StringBuilder),
     Binary(BinaryBuilder),
+    Json(StringBuilder),
 
     Int16List(ListBuilder<Int16Builder>),
     Int32List(ListBuilder<Int32Builder>),
@@ -102,18 +124,13 @@ enum ColumnBuilder {
     Date32List(ListBuilder<Date32Builder>),
     TimestampNaiveList(ListBuilder<TimestampMicrosecondBuilder>),
     TimestampUtcList(ListBuilder<TimestampMicrosecondBuilder>),
+    UuidList(ListBuilder<StringBuilder>),
     BinaryList(ListBuilder<BinaryBuilder>),
+    JsonList(ListBuilder<StringBuilder>),
 }
 
 impl ColumnBuilder {
     fn new(kind: ColumnKind, capacity: usize) -> Self {
-        let dec_builder = || {
-            Decimal128Builder::with_capacity(capacity).with_data_type(DataType::Decimal128(
-                DEFAULT_NUMERIC_PRECISION,
-                DEFAULT_NUMERIC_SCALE,
-            ))
-        };
-
         match kind {
             ColumnKind::TextFallback => {
                 Self::Utf8(StringBuilder::with_capacity(capacity, capacity * 16))
@@ -125,13 +142,10 @@ impl ColumnBuilder {
                 PgScalarKind::Float4 => Self::Float32(Float32Builder::with_capacity(capacity)),
                 PgScalarKind::Float8 => Self::Float64(Float64Builder::with_capacity(capacity)),
                 PgScalarKind::Bool => Self::Bool(BooleanBuilder::with_capacity(capacity)),
-                PgScalarKind::Text
-                | PgScalarKind::Uuid
-                | PgScalarKind::Json
-                | PgScalarKind::Jsonb => {
+                PgScalarKind::Text => {
                     Self::Utf8(StringBuilder::with_capacity(capacity, capacity * 16))
                 }
-                PgScalarKind::Numeric => Self::Decimal128(dec_builder()),
+                PgScalarKind::Numeric => Self::Decimal128(new_decimal_builder(Some(capacity))),
                 PgScalarKind::Date => Self::Date32(Date32Builder::with_capacity(capacity)),
                 PgScalarKind::Timestamp => {
                     Self::TimestampNaive(TimestampMicrosecondBuilder::with_capacity(capacity))
@@ -139,8 +153,14 @@ impl ColumnBuilder {
                 PgScalarKind::Timestamptz => Self::TimestampUtc(
                     TimestampMicrosecondBuilder::with_capacity(capacity).with_timezone("UTC"),
                 ),
+                PgScalarKind::Uuid => {
+                    Self::Uuid(StringBuilder::with_capacity(capacity, capacity * 36))
+                }
                 PgScalarKind::Bytea => {
                     Self::Binary(BinaryBuilder::with_capacity(capacity, capacity * 16))
+                }
+                PgScalarKind::Json | PgScalarKind::Jsonb => {
+                    Self::Json(StringBuilder::with_capacity(capacity, capacity * 16))
                 }
             },
             ColumnKind::Array(elem) => match elem {
@@ -150,16 +170,9 @@ impl ColumnBuilder {
                 PgScalarKind::Float4 => Self::Float32List(ListBuilder::new(Float32Builder::new())),
                 PgScalarKind::Float8 => Self::Float64List(ListBuilder::new(Float64Builder::new())),
                 PgScalarKind::Bool => Self::BoolList(ListBuilder::new(BooleanBuilder::new())),
-                PgScalarKind::Text
-                | PgScalarKind::Uuid
-                | PgScalarKind::Json
-                | PgScalarKind::Jsonb => Self::Utf8List(ListBuilder::new(StringBuilder::new())),
+                PgScalarKind::Text => Self::Utf8List(ListBuilder::new(StringBuilder::new())),
                 PgScalarKind::Numeric => {
-                    let inner = Decimal128Builder::new().with_data_type(DataType::Decimal128(
-                        DEFAULT_NUMERIC_PRECISION,
-                        DEFAULT_NUMERIC_SCALE,
-                    ));
-                    Self::Decimal128List(ListBuilder::new(inner))
+                    Self::Decimal128List(ListBuilder::new(new_decimal_builder(None)))
                 }
                 PgScalarKind::Date => Self::Date32List(ListBuilder::new(Date32Builder::new())),
                 PgScalarKind::Timestamp => {
@@ -168,9 +181,116 @@ impl ColumnBuilder {
                 PgScalarKind::Timestamptz => Self::TimestampUtcList(ListBuilder::new(
                     TimestampMicrosecondBuilder::new().with_timezone("UTC"),
                 )),
+                PgScalarKind::Uuid => Self::UuidList(ListBuilder::new(StringBuilder::new())),
                 PgScalarKind::Bytea => Self::BinaryList(ListBuilder::new(BinaryBuilder::new())),
+                PgScalarKind::Json | PgScalarKind::Jsonb => {
+                    Self::JsonList(ListBuilder::new(StringBuilder::new()))
+                }
             },
         }
+    }
+
+    fn append_cell(&mut self, row: &Row, idx: usize, name: &str) -> Result<(), PostgresError> {
+        match self {
+            Self::Int16(b) => b.append_option(decode_cell::<i16>(row, idx, name)?),
+            Self::Int32(b) => b.append_option(decode_cell::<i32>(row, idx, name)?),
+            Self::Int64(b) => b.append_option(decode_cell::<i64>(row, idx, name)?),
+            Self::Float32(b) => b.append_option(decode_cell::<f32>(row, idx, name)?),
+            Self::Float64(b) => b.append_option(decode_cell::<f64>(row, idx, name)?),
+            Self::Bool(b) => b.append_option(decode_cell::<bool>(row, idx, name)?),
+            Self::Utf8(b) => {
+                let v: Option<&str> = decode_cell(row, idx, name)?;
+                b.append_option(v);
+            }
+            Self::Decimal128(b) => match decode_cell::<PgNumeric>(row, idx, name)? {
+                Some(num) => {
+                    let v =
+                        num.to_decimal128(name, DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE)?;
+                    b.append_value(v);
+                }
+                None => b.append_null(),
+            },
+            Self::Date32(b) => match decode_cell::<NaiveDate>(row, idx, name)? {
+                Some(d) => b.append_value(date_to_arrow_days(d)?),
+                None => b.append_null(),
+            },
+            Self::TimestampNaive(b) => match decode_cell::<NaiveDateTime>(row, idx, name)? {
+                Some(dt) => b.append_value(naive_timestamp_to_micros(dt)),
+                None => b.append_null(),
+            },
+            Self::TimestampUtc(b) => match decode_cell::<DateTime<Utc>>(row, idx, name)? {
+                Some(dt) => b.append_value(utc_timestamp_to_micros(dt)),
+                None => b.append_null(),
+            },
+            Self::Uuid(b) => match decode_cell::<Uuid>(row, idx, name)? {
+                Some(u) => b.append_value(u.to_string()),
+                None => b.append_null(),
+            },
+            Self::Binary(b) => {
+                let v: Option<&[u8]> = decode_cell(row, idx, name)?;
+                b.append_option(v);
+            }
+            Self::Json(b) => match decode_cell::<PgJsonText>(row, idx, name)? {
+                Some(j) => b.append_value(j.as_str()),
+                None => b.append_null(),
+            },
+
+            Self::Int16List(b) => append_direct_list!(i16, row, idx, name, b),
+            Self::Int32List(b) => append_direct_list!(i32, row, idx, name, b),
+            Self::Int64List(b) => append_direct_list!(i64, row, idx, name, b),
+            Self::Float32List(b) => append_direct_list!(f32, row, idx, name, b),
+            Self::Float64List(b) => append_direct_list!(f64, row, idx, name, b),
+            Self::BoolList(b) => append_direct_list!(bool, row, idx, name, b),
+            Self::Utf8List(b) => append_direct_list!(String, row, idx, name, b),
+            Self::Decimal128List(b) => {
+                try_append_list::<PgNumeric, _, _>(row, idx, name, b, |vals, item| {
+                    match item {
+                        Some(num) => vals.append_value(num.to_decimal128(
+                            name,
+                            DEFAULT_NUMERIC_PRECISION,
+                            DEFAULT_NUMERIC_SCALE,
+                        )?),
+                        None => vals.append_null(),
+                    }
+                    Ok(())
+                })?;
+            }
+            Self::Date32List(b) => {
+                try_append_list::<NaiveDate, _, _>(row, idx, name, b, |vals, item| {
+                    match item {
+                        Some(d) => vals.append_value(date_to_arrow_days(d)?),
+                        None => vals.append_null(),
+                    }
+                    Ok(())
+                })?;
+            }
+            Self::TimestampNaiveList(b) => {
+                try_append_list::<NaiveDateTime, _, _>(row, idx, name, b, |vals, item| {
+                    vals.append_option(item.map(naive_timestamp_to_micros));
+                    Ok(())
+                })?;
+            }
+            Self::TimestampUtcList(b) => {
+                try_append_list::<DateTime<Utc>, _, _>(row, idx, name, b, |vals, item| {
+                    vals.append_option(item.map(utc_timestamp_to_micros));
+                    Ok(())
+                })?;
+            }
+            Self::UuidList(b) => {
+                try_append_list::<Uuid, _, _>(row, idx, name, b, |vals, item| {
+                    vals.append_option(item.map(|u| u.to_string()));
+                    Ok(())
+                })?;
+            }
+            Self::BinaryList(b) => append_direct_list!(Vec<u8>, row, idx, name, b),
+            Self::JsonList(b) => {
+                try_append_list::<PgJsonText, _, _>(row, idx, name, b, |vals, item| {
+                    vals.append_option(item.map(PgJsonText::into_string));
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn finish(&mut self) -> arrow_array::ArrayRef {
@@ -181,7 +301,7 @@ impl ColumnBuilder {
             Self::Float32(b) => Arc::new(b.finish()),
             Self::Float64(b) => Arc::new(b.finish()),
             Self::Bool(b) => Arc::new(b.finish()),
-            Self::Utf8(b) => Arc::new(b.finish()),
+            Self::Utf8(b) | Self::Uuid(b) | Self::Json(b) => Arc::new(b.finish()),
             Self::Decimal128(b) => Arc::new(b.finish()),
             Self::Date32(b) => Arc::new(b.finish()),
             Self::TimestampNaive(b) => Arc::new(b.finish()),
@@ -194,7 +314,7 @@ impl ColumnBuilder {
             Self::Float32List(b) => Arc::new(b.finish()),
             Self::Float64List(b) => Arc::new(b.finish()),
             Self::BoolList(b) => Arc::new(b.finish()),
-            Self::Utf8List(b) => Arc::new(b.finish()),
+            Self::Utf8List(b) | Self::UuidList(b) | Self::JsonList(b) => Arc::new(b.finish()),
             Self::Decimal128List(b) => Arc::new(b.finish()),
             Self::Date32List(b) => Arc::new(b.finish()),
             Self::TimestampNaiveList(b) => Arc::new(b.finish()),
@@ -255,187 +375,7 @@ pub(crate) fn rows_to_record_batch(
 
     for row in rows {
         for (idx, (col, builder)) in columns.iter().zip(builders.iter_mut()).enumerate() {
-            let name = col.name();
-            match (col.kind(), builder) {
-                (ColumnKind::TextFallback, ColumnBuilder::Utf8(b))
-                | (ColumnKind::Scalar(PgScalarKind::Text), ColumnBuilder::Utf8(b)) => {
-                    let v: Option<&str> = decode_cell(row, idx, name)?;
-                    b.append_option(v);
-                }
-                (ColumnKind::Scalar(PgScalarKind::Int2), ColumnBuilder::Int16(b)) => {
-                    b.append_option(decode_cell::<i16>(row, idx, name)?);
-                }
-                (ColumnKind::Scalar(PgScalarKind::Int4), ColumnBuilder::Int32(b)) => {
-                    b.append_option(decode_cell::<i32>(row, idx, name)?);
-                }
-                (ColumnKind::Scalar(PgScalarKind::Int8), ColumnBuilder::Int64(b)) => {
-                    b.append_option(decode_cell::<i64>(row, idx, name)?);
-                }
-                (ColumnKind::Scalar(PgScalarKind::Float4), ColumnBuilder::Float32(b)) => {
-                    b.append_option(decode_cell::<f32>(row, idx, name)?);
-                }
-                (ColumnKind::Scalar(PgScalarKind::Float8), ColumnBuilder::Float64(b)) => {
-                    b.append_option(decode_cell::<f64>(row, idx, name)?);
-                }
-                (ColumnKind::Scalar(PgScalarKind::Bool), ColumnBuilder::Bool(b)) => {
-                    b.append_option(decode_cell::<bool>(row, idx, name)?);
-                }
-                (ColumnKind::Scalar(PgScalarKind::Numeric), ColumnBuilder::Decimal128(b)) => {
-                    match decode_cell::<PgNumeric>(row, idx, name)? {
-                        Some(num) => {
-                            let v = num.to_decimal128(
-                                name,
-                                DEFAULT_NUMERIC_PRECISION,
-                                DEFAULT_NUMERIC_SCALE,
-                            )?;
-                            b.append_value(v);
-                        }
-                        None => b.append_null(),
-                    }
-                }
-                (ColumnKind::Scalar(PgScalarKind::Date), ColumnBuilder::Date32(b)) => {
-                    match decode_cell::<NaiveDate>(row, idx, name)? {
-                        Some(d) => b.append_value(date_to_arrow_days(d)?),
-                        None => b.append_null(),
-                    }
-                }
-                (ColumnKind::Scalar(PgScalarKind::Timestamp), ColumnBuilder::TimestampNaive(b)) => {
-                    match decode_cell::<NaiveDateTime>(row, idx, name)? {
-                        Some(dt) => b.append_value(naive_timestamp_to_micros(dt)),
-                        None => b.append_null(),
-                    }
-                }
-                (ColumnKind::Scalar(PgScalarKind::Timestamptz), ColumnBuilder::TimestampUtc(b)) => {
-                    match decode_cell::<DateTime<Utc>>(row, idx, name)? {
-                        Some(dt) => b.append_value(utc_timestamp_to_micros(dt)),
-                        None => b.append_null(),
-                    }
-                }
-                (ColumnKind::Scalar(PgScalarKind::Uuid), ColumnBuilder::Utf8(b)) => {
-                    match decode_cell::<Uuid>(row, idx, name)? {
-                        Some(u) => b.append_value(u.to_string()),
-                        None => b.append_null(),
-                    }
-                }
-                (ColumnKind::Scalar(PgScalarKind::Bytea), ColumnBuilder::Binary(b)) => {
-                    let v: Option<&[u8]> = decode_cell(row, idx, name)?;
-                    b.append_option(v);
-                }
-                (
-                    ColumnKind::Scalar(PgScalarKind::Json | PgScalarKind::Jsonb),
-                    ColumnBuilder::Utf8(b),
-                ) => match decode_cell::<PgJsonText>(row, idx, name)? {
-                    Some(j) => b.append_value(j.as_str()),
-                    None => b.append_null(),
-                },
-
-                // Arrays
-                (ColumnKind::Array(PgScalarKind::Int2), ColumnBuilder::Int16List(b)) => {
-                    try_append_list::<i16, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item);
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Int4), ColumnBuilder::Int32List(b)) => {
-                    try_append_list::<i32, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item);
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Int8), ColumnBuilder::Int64List(b)) => {
-                    try_append_list::<i64, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item);
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Float4), ColumnBuilder::Float32List(b)) => {
-                    try_append_list::<f32, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item);
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Float8), ColumnBuilder::Float64List(b)) => {
-                    try_append_list::<f64, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item);
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Bool), ColumnBuilder::BoolList(b)) => {
-                    try_append_list::<bool, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item);
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Text), ColumnBuilder::Utf8List(b)) => {
-                    try_append_list::<String, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item);
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Numeric), ColumnBuilder::Decimal128List(b)) => {
-                    try_append_list::<PgNumeric, _, _>(row, idx, name, b, |vals, item| {
-                        match item {
-                            Some(num) => vals.append_value(num.to_decimal128(
-                                name,
-                                DEFAULT_NUMERIC_PRECISION,
-                                DEFAULT_NUMERIC_SCALE,
-                            )?),
-                            None => vals.append_null(),
-                        }
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Date), ColumnBuilder::Date32List(b)) => {
-                    try_append_list::<NaiveDate, _, _>(row, idx, name, b, |vals, item| {
-                        match item {
-                            Some(d) => vals.append_value(date_to_arrow_days(d)?),
-                            None => vals.append_null(),
-                        }
-                        Ok(())
-                    })?;
-                }
-                (
-                    ColumnKind::Array(PgScalarKind::Timestamp),
-                    ColumnBuilder::TimestampNaiveList(b),
-                ) => {
-                    try_append_list::<NaiveDateTime, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item.map(naive_timestamp_to_micros));
-                        Ok(())
-                    })?;
-                }
-                (
-                    ColumnKind::Array(PgScalarKind::Timestamptz),
-                    ColumnBuilder::TimestampUtcList(b),
-                ) => {
-                    try_append_list::<DateTime<Utc>, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item.map(utc_timestamp_to_micros));
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Uuid), ColumnBuilder::Utf8List(b)) => {
-                    try_append_list::<Uuid, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item.map(|u| u.to_string()));
-                        Ok(())
-                    })?;
-                }
-                (ColumnKind::Array(PgScalarKind::Bytea), ColumnBuilder::BinaryList(b)) => {
-                    try_append_list::<Vec<u8>, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item);
-                        Ok(())
-                    })?;
-                }
-                (
-                    ColumnKind::Array(PgScalarKind::Json | PgScalarKind::Jsonb),
-                    ColumnBuilder::Utf8List(b),
-                ) => {
-                    try_append_list::<PgJsonText, _, _>(row, idx, name, b, |vals, item| {
-                        vals.append_option(item.map(PgJsonText::into_string));
-                        Ok(())
-                    })?;
-                }
-
-                _ => unreachable!("ColumnBuilder variant always matches ColumnKind"),
-            }
+            builder.append_cell(row, idx, col.name())?;
         }
     }
 

@@ -34,10 +34,6 @@ impl PostgresSource {
         config.validate()?;
         Ok(Self { connection, config })
     }
-
-    pub fn config(&self) -> &PostgresSourceConfig {
-        &self.config
-    }
 }
 
 fn statement_columns(stmt: &Statement) -> Vec<ColumnSpec> {
@@ -47,25 +43,35 @@ fn statement_columns(stmt: &Statement) -> Vec<ColumnSpec> {
         .collect()
 }
 
-async fn prepare_plan(
+async fn discover_plan(
     tx: &Transaction<'_>,
     base_sql: &str,
     config: &PostgresSourceConfig,
-    reprepare_text_casts: bool,
-) -> std::result::Result<(SchemaPlan, Statement), PostgresError> {
+) -> std::result::Result<(SchemaPlan, Option<String>, Statement), PostgresError> {
     let initial_stmt = tx.prepare(base_sql).await?;
     let cols = statement_columns(&initial_stmt);
     let plan = build_arrow_schema(&cols, config.unknown_types)?;
+    let wrapped_sql = if plan.has_text_cast_columns() {
+        Some(wrap_sql_with_text_casts(base_sql, &plan)?)
+    } else {
+        None
+    };
 
-    if plan.has_text_cast_columns() {
-        let wrapped_sql = wrap_sql_with_text_casts(base_sql, &plan)?;
-        if reprepare_text_casts {
-            let exec_stmt = tx.prepare(&wrapped_sql).await?;
-            return Ok((plan, exec_stmt));
-        }
-    }
+    Ok((plan, wrapped_sql, initial_stmt))
+}
 
-    Ok((plan, initial_stmt))
+async fn prepare_executable(
+    tx: &Transaction<'_>,
+    base_sql: &str,
+    config: &PostgresSourceConfig,
+) -> std::result::Result<(SchemaPlan, Statement), PostgresError> {
+    let (plan, wrapped_sql, initial_stmt) = discover_plan(tx, base_sql, config).await?;
+    let exec_stmt = match wrapped_sql {
+        Some(sql) => tx.prepare(&sql).await?,
+        None => initial_stmt,
+    };
+
+    Ok((plan, exec_stmt))
 }
 
 async fn bind_portal(
@@ -125,7 +131,7 @@ impl Source for PostgresSource {
             .await
             .map_err(PostgresError::from)?;
 
-        let (plan, _stmt) = prepare_plan(&tx, &base_sql, &self.config, false).await?;
+        let (plan, _, _) = discover_plan(&tx, &base_sql, &self.config).await?;
         tx.commit().await.map_err(PostgresError::from)?;
         Ok(plan.schema())
     }
@@ -171,7 +177,7 @@ impl Source for PostgresSource {
             };
 
             let setup: std::result::Result<(SchemaPlan, Portal), PostgresError> = async {
-                let (plan, exec_stmt) = prepare_plan(&tx, &base_sql, &config, true).await?;
+                let (plan, exec_stmt) = prepare_executable(&tx, &base_sql, &config).await?;
                 let portal =
                     bind_portal(&tx, &exec_stmt, &config, prior_cursor_value.as_ref()).await?;
                 Ok((plan, portal))

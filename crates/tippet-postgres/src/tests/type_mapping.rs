@@ -2,12 +2,17 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, TimeUnit};
 use chrono::{NaiveDate, TimeZone, Utc};
-use tippet_postgres::{
-    ColumnSpec, DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, PgJsonText, PgNumeric,
-    PostgresError, UnknownTypePolicy, build_arrow_schema, date_to_arrow_days, map_pg_type,
-    naive_timestamp_to_micros, utc_timestamp_to_micros,
-};
 use tokio_postgres::types::{FromSql, Kind, ToSql, Type, private::BytesMut};
+
+use crate::config::UnknownTypePolicy;
+use crate::convert::{
+    PgJsonText, date_to_arrow_days, naive_timestamp_to_micros, utc_timestamp_to_micros,
+};
+use crate::error::PostgresError;
+use crate::numeric::PgNumeric;
+use crate::types::{
+    ColumnSpec, DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, build_arrow_schema, map_pg_type,
+};
 
 #[test]
 fn maps_all_standard_scalar_pg_types_to_arrow() {
@@ -330,7 +335,11 @@ fn pg_numeric_parse_str_round_trips_through_wire_format_and_decimal128() {
 }
 
 fn encode_pg_1d_array(elem_oid: u32, elements: &[Option<&[u8]>]) -> Vec<u8> {
-    let has_nulls: i32 = if elements.iter().any(Option::is_none) { 1 } else { 0 };
+    let has_nulls: i32 = if elements.iter().any(Option::is_none) {
+        1
+    } else {
+        0
+    };
     let mut buf = Vec::new();
     if elements.is_empty() {
         // 0-dimensional empty PostgreSQL array
@@ -361,10 +370,7 @@ fn pg_array_wire_decoding_handles_null_elements_and_empty_arrays() {
     // NUMERIC[] with [123.45, NULL, -0.0005]
     let n1 = encode_pg_numeric(0, 0x0000, 2, &[123, 4500]);
     let n2 = encode_pg_numeric(-1, 0x4000, 4, &[5]);
-    let raw_num_arr = encode_pg_1d_array(
-        Type::NUMERIC.oid(),
-        &[Some(&n1), None, Some(&n2)],
-    );
+    let raw_num_arr = encode_pg_1d_array(Type::NUMERIC.oid(), &[Some(&n1), None, Some(&n2)]);
     let decoded_nums =
         Vec::<Option<PgNumeric>>::from_sql(&Type::NUMERIC_ARRAY, &raw_num_arr).unwrap();
     assert_eq!(decoded_nums.len(), 3);
@@ -402,7 +408,3 @@ fn pg_array_wire_decoding_handles_null_elements_and_empty_arrays() {
     assert!(decoded_jsonb[0].is_none());
     assert_eq!(decoded_jsonb[1].as_ref().unwrap().as_str(), r#"{"k":1}"#);
 }
-
-
-
-

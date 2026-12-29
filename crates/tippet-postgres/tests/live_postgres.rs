@@ -16,7 +16,7 @@ use tippet_core::{
 };
 use tippet_postgres::{
     DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, PostgresConnection,
-    PostgresConnectionConfig, PostgresSourceConfig, UnknownTypePolicy,
+    PostgresConnectionConfig, PostgresSource, PostgresSourceConfig, UnknownTypePolicy,
 };
 
 fn test_postgres_url() -> Option<String> {
@@ -278,6 +278,36 @@ async fn live_unknown_types_fail_fast_by_default_and_succeed_with_text_fallback(
     assert!(values.contains(&"G"), "expected G in ratings: {values:?}");
 }
 
+async fn collect_actor_ids(
+    source: &PostgresSource,
+    pipeline_id: &str,
+    after_actor_id: i32,
+) -> Vec<i32> {
+    let mut stream = source
+        .extract(ExtractOptions {
+            batch_size: 10,
+            cursor: Some(Cursor {
+                pipeline_id: pipeline_id.into(),
+                last_extracted_at: Utc::now(),
+                cursor_value: Some(json!(after_actor_id)),
+            }),
+        })
+        .await
+        .unwrap();
+
+    let mut ids = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        ids.extend(col.iter().flatten());
+    }
+    ids
+}
+
 #[tokio::test]
 async fn live_incremental_cursor_filtering_in_table_and_query_modes() {
     let Some(url) = test_postgres_url() else {
@@ -352,27 +382,8 @@ async fn live_incremental_cursor_filtering_in_table_and_query_modes() {
                 .with_cursor_column("actor_id"),
         )
         .unwrap();
-    let mut table_delta_stream = table_delta_source
-        .extract(ExtractOptions {
-            batch_size: 10,
-            cursor: Some(Cursor {
-                pipeline_id: "pagila-actors-table-delta".into(),
-                last_extracted_at: Utc::now(),
-                cursor_value: Some(json!(5)),
-            }),
-        })
-        .await
-        .unwrap();
-    let mut table_delta_ids = Vec::new();
-    while let Some(batch) = table_delta_stream.next().await {
-        let batch = batch.unwrap();
-        let col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        table_delta_ids.extend(col.iter().flatten());
-    }
+    let table_delta_ids =
+        collect_actor_ids(&table_delta_source, "pagila-actors-table-delta", 5).await;
     assert!(!table_delta_ids.is_empty());
     assert!(table_delta_ids.iter().all(|&id| id > 5));
 
@@ -385,28 +396,7 @@ async fn live_incremental_cursor_filtering_in_table_and_query_modes() {
             .with_cursor_column("actor_id"),
         )
         .unwrap();
-    let mut stream = query_source
-        .extract(ExtractOptions {
-            batch_size: 10,
-            cursor: Some(Cursor {
-                pipeline_id: "pagila-actors-query".into(),
-                last_extracted_at: Utc::now(),
-                cursor_value: Some(json!(5)),
-            }),
-        })
-        .await
-        .unwrap();
-
-    let mut ids = Vec::new();
-    while let Some(batch) = stream.next().await {
-        let batch = batch.unwrap();
-        let col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        ids.extend(col.iter().flatten());
-    }
+    let ids = collect_actor_ids(&query_source, "pagila-actors-query", 5).await;
     assert!(!ids.is_empty());
     assert!(ids.iter().all(|&id| id > 5));
 }

@@ -14,13 +14,13 @@ pub const DEFAULT_NUMERIC_SCALE: i8 = 10;
 
 /// Metadata for a single PostgreSQL result column discovered via `prepare`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnSpec {
-    pub name: String,
-    pub pg_type: Type,
+pub(crate) struct ColumnSpec {
+    pub(crate) name: String,
+    pub(crate) pg_type: Type,
 }
 
 impl ColumnSpec {
-    pub fn new(name: impl Into<String>, pg_type: Type) -> Self {
+    pub(crate) fn new(name: impl Into<String>, pg_type: Type) -> Self {
         Self {
             name: name.into(),
             pg_type,
@@ -80,27 +80,23 @@ pub(crate) enum ColumnKind {
 
 /// Result of mapping a single PostgreSQL column to an Arrow field.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MappedColumn {
+pub(crate) struct MappedColumn {
     name: String,
-    pg_type: Type,
     data_type: DataType,
     kind: ColumnKind,
 }
 
 impl MappedColumn {
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
-    pub fn pg_type(&self) -> &Type {
-        &self.pg_type
-    }
-
-    pub fn data_type(&self) -> &DataType {
+    #[cfg(test)]
+    pub(crate) fn data_type(&self) -> &DataType {
         &self.data_type
     }
 
-    pub fn requires_text_cast(&self) -> bool {
+    pub(crate) fn requires_text_cast(&self) -> bool {
         matches!(self.kind, ColumnKind::TextFallback)
     }
 
@@ -108,34 +104,34 @@ impl MappedColumn {
         self.kind
     }
 
-    pub fn to_field(&self) -> Field {
+    pub(crate) fn to_field(&self) -> Field {
         Field::new(&self.name, self.data_type.clone(), true)
     }
 }
 
 /// Complete Arrow schema and column decoding plan for a PostgreSQL query.
 #[derive(Debug, Clone)]
-pub struct SchemaPlan {
+pub(crate) struct SchemaPlan {
     schema: SchemaRef,
     columns: Vec<MappedColumn>,
 }
 
 impl SchemaPlan {
-    pub fn schema(&self) -> SchemaRef {
+    pub(crate) fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
 
-    pub fn columns(&self) -> &[MappedColumn] {
+    pub(crate) fn columns(&self) -> &[MappedColumn] {
         &self.columns
     }
 
-    pub fn has_text_cast_columns(&self) -> bool {
+    pub(crate) fn has_text_cast_columns(&self) -> bool {
         self.columns.iter().any(MappedColumn::requires_text_cast)
     }
 }
 
 /// Map a single PostgreSQL column type to an Arrow `DataType` according to `policy`.
-pub fn map_pg_type(
+pub(crate) fn map_pg_type(
     column: &str,
     pg_type: &Type,
     policy: UnknownTypePolicy,
@@ -204,14 +200,13 @@ pub fn map_pg_type(
 
     Ok(MappedColumn {
         name: column.to_string(),
-        pg_type: pg_type.clone(),
         data_type,
         kind,
     })
 }
 
 /// Build an Arrow `SchemaPlan` from a list of discovered PostgreSQL columns.
-pub fn build_arrow_schema(
+pub(crate) fn build_arrow_schema(
     columns: &[ColumnSpec],
     policy: UnknownTypePolicy,
 ) -> Result<SchemaPlan, PostgresError> {

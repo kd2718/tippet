@@ -41,11 +41,6 @@ impl PostgresConnection {
         Ok(Self { pool })
     }
 
-    /// Access the underlying `deadpool_postgres::Pool`.
-    pub fn pool(&self) -> &Pool {
-        &self.pool
-    }
-
     /// Construct a `PostgresSource` bound to this shared `PostgresConnection`.
     pub fn source(&self, config: PostgresSourceConfig) -> Result<PostgresSource, PostgresError> {
         PostgresSource::new(self.clone(), config)

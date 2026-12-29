@@ -1,16 +1,20 @@
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::json;
-use tippet_postgres::{
-    ColumnSpec, PgCursorParam, PostgresConnection, PostgresConnectionConfig, PostgresError,
-    PostgresSourceConfig, UnknownTypePolicy, build_arrow_schema, build_base_sql,
-    wrap_sql_with_text_casts,
-};
 use tokio_postgres::types::{IsNull, Kind, ToSql, Type, private::BytesMut};
+
+use crate::config::{PostgresConnectionConfig, PostgresSourceConfig, UnknownTypePolicy};
+use crate::connection::PostgresConnection;
+use crate::error::PostgresError;
+use crate::query::{PgCursorParam, build_base_sql, wrap_sql_with_text_casts};
+use crate::types::{ColumnSpec, build_arrow_schema};
 
 #[test]
 fn table_mode_generates_quoted_select_without_cursor() {
     let cfg = PostgresSourceConfig::table("film");
-    assert_eq!(build_base_sql(&cfg, false).unwrap(), r#"SELECT * FROM "film""#);
+    assert_eq!(
+        build_base_sql(&cfg, false).unwrap(),
+        r#"SELECT * FROM "film""#
+    );
 
     let cfg = PostgresSourceConfig::table("film").with_schema("public");
     assert_eq!(
@@ -152,6 +156,16 @@ fn cursor_param_converts_json_values_to_matching_pg_types() {
         .unwrap(),
         PgCursorParam::Timestamptz(expected_utc)
     );
+    // Non-UTC RFC 3339 offset normalizes to the same UTC instant
+    assert_eq!(
+        PgCursorParam::from_json(
+            "tsz",
+            &json!("2025-01-15T17:30:45.123456+05:00"),
+            &Type::TIMESTAMPTZ
+        )
+        .unwrap(),
+        PgCursorParam::Timestamptz(expected_utc)
+    );
     assert!(matches!(
         PgCursorParam::from_json("amt", &json!("123.45"), &Type::NUMERIC).unwrap(),
         PgCursorParam::Numeric(_)
@@ -201,4 +215,3 @@ fn connection_config_validation_rejects_invalid_settings() {
         PostgresConnection::new(PostgresConnectionConfig::new("not a valid ::: url")).is_err()
     );
 }
-
