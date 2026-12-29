@@ -101,6 +101,7 @@ async fn streams_multiple_batches_and_returns_summary() {
     let config = PipelineConfig {
         batch_size: 1_024,
         buffer_size: 2,
+        ..Default::default()
     };
     let summary = Pipeline::new(Box::new(source), Box::new(sink), config)
         .run()
@@ -143,6 +144,7 @@ async fn rejects_zero_batch_size() {
     let config = PipelineConfig {
         batch_size: 0,
         buffer_size: 2,
+        ..Default::default()
     };
     let err = Pipeline::new(Box::new(source), Box::new(sink), config)
         .run()
@@ -164,6 +166,7 @@ async fn rejects_zero_buffer_size() {
     let config = PipelineConfig {
         batch_size: 100,
         buffer_size: 0,
+        ..Default::default()
     };
     let err = Pipeline::new(Box::new(source), Box::new(sink), config)
         .run()
@@ -252,6 +255,7 @@ async fn applies_backpressure_when_sink_is_slow() {
     let config = PipelineConfig {
         batch_size: 1,
         buffer_size: 2,
+        ..Default::default()
     };
     let handle = tokio::spawn(Pipeline::new(Box::new(source), Box::new(sink), config).run());
 
@@ -429,6 +433,7 @@ async fn mid_stream_sink_error_propagates_and_cancels_producer_without_leaking()
     let config = PipelineConfig {
         batch_size: 1,
         buffer_size: 1,
+        ..Default::default()
     };
     let err = tokio::time::timeout(
         Duration::from_secs(2),

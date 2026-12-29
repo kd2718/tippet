@@ -15,6 +15,9 @@ pub enum Error {
     #[error("invalid configuration: {0}")]
     Config(String),
 
+    #[error("extraction metadata column '{column}' collides with existing source column")]
+    SchemaCollision { column: String },
+
     #[error("pipeline task failed: {0}")]
     TaskJoin(String),
 }
