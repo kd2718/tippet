@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tippet-pagila
+    environment:
+      POSTGRES_USER: ${TIPPET_PG_USER:-tippet}
+      POSTGRES_PASSWORD: ${TIPPET_PG_PASSWORD:-tippet}
+      POSTGRES_DB: ${TIPPET_PG_DB:-pagila}
+    ports:
+      - "${TIPPET_PG_PORT:-5433}:5432"
+    volumes:
+      - ./docker/pagila/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${TIPPET_PG_USER:-tippet} -d ${TIPPET_PG_DB:-pagila}"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
