@@ -30,11 +30,26 @@ fn make_batch(ids: &[i64], names: &[Option<&str>]) -> RecordBatch {
 struct FakeSource {
     schema: SchemaRef,
     batches: Vec<RecordBatch>,
+    extract_called: Arc<AtomicBool>,
 }
 
 impl FakeSource {
     fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
-        Self { schema, batches }
+        Self {
+            schema,
+            batches,
+            extract_called: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn with_tracking(schema: SchemaRef, batches: Vec<RecordBatch>) -> (Self, Arc<AtomicBool>) {
+        let extract_called = Arc::new(AtomicBool::new(false));
+        let source = Self {
+            schema,
+            batches,
+            extract_called: Arc::clone(&extract_called),
+        };
+        (source, extract_called)
     }
 }
 
@@ -45,6 +60,7 @@ impl Source for FakeSource {
     }
 
     async fn extract(&self, _options: ExtractOptions) -> Result<RecordBatchStream> {
+        self.extract_called.store(true, Ordering::SeqCst);
         let items: Vec<Result<RecordBatch>> = self.batches.iter().cloned().map(Ok).collect();
         Ok(Box::pin(stream::iter(items)))
     }
@@ -402,25 +418,6 @@ async fn rejects_invalid_static_tag_configuration() {
     }
 }
 
-struct TrackingSource {
-    schema: SchemaRef,
-    batches: Vec<RecordBatch>,
-    extract_called: Arc<AtomicBool>,
-}
-
-#[async_trait]
-impl Source for TrackingSource {
-    async fn schema(&self) -> Result<SchemaRef> {
-        Ok(Arc::clone(&self.schema))
-    }
-
-    async fn extract(&self, _options: ExtractOptions) -> Result<RecordBatchStream> {
-        self.extract_called.store(true, Ordering::SeqCst);
-        let items: Vec<Result<RecordBatch>> = self.batches.iter().cloned().map(Ok).collect();
-        Ok(Box::pin(stream::iter(items)))
-    }
-}
-
 #[tokio::test]
 async fn schema_collision_with_standard_or_tag_column_fails_fast_before_writing() {
     // 1. Source already has `_tippet_extracted_at`
@@ -479,12 +476,7 @@ async fn schema_collision_with_standard_or_tag_column_fails_fast_before_writing(
     ];
 
     for (schema, batch, meta_cfg, colliding_col) in cases {
-        let extract_called = Arc::new(AtomicBool::new(false));
-        let source = TrackingSource {
-            schema,
-            batches: vec![batch],
-            extract_called: Arc::clone(&extract_called),
-        };
+        let (source, extract_called) = FakeSource::with_tracking(schema, vec![batch]);
         let (sink, sink_state) = FakeSink::new();
         let config = PipelineConfig {
             extraction_metadata: meta_cfg,

@@ -126,19 +126,15 @@ impl Pipeline {
         let mut batches_processed: u64 = 0;
 
         while let Some(batch) = rx.recv().await {
-            let batch = match &decorator {
-                Some(dec) => match dec.decorate_batch(batch) {
-                    Ok(decorated) => decorated,
-                    Err(err) => {
-                        drop(rx);
-                        producer.abort_and_join().await;
-                        return Err(err);
-                    }
-                },
-                None => batch,
-            };
             let batch_rows = batch.num_rows() as u64;
-            if let Err(err) = self.sink.write_batch(batch).await {
+            let write_result = match &decorator {
+                Some(dec) => match dec.decorate_batch(batch) {
+                    Ok(decorated) => self.sink.write_batch(decorated).await,
+                    Err(err) => Err(err),
+                },
+                None => self.sink.write_batch(batch).await,
+            };
+            if let Err(err) = write_result {
                 drop(rx);
                 producer.abort_and_join().await;
                 return Err(err);

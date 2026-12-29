@@ -80,24 +80,6 @@ impl MetadataDecorator {
             return Ok(None);
         }
 
-        for key in config.tags.keys() {
-            if key.is_empty() {
-                return Err(Error::config(
-                    "extraction metadata tag key must not be empty",
-                ));
-            }
-            if config.include_extracted_at && key == EXTRACTED_AT_COLUMN {
-                return Err(Error::config(format!(
-                    "extraction metadata tag '{key}' collides with standard metadata column"
-                )));
-            }
-            if config.include_run_id && key == RUN_ID_COLUMN {
-                return Err(Error::config(format!(
-                    "extraction metadata tag '{key}' collides with standard metadata column"
-                )));
-            }
-        }
-
         let mut metadata_fields = Vec::new();
         let extracted_at_micros = if config.include_extracted_at {
             metadata_fields.push(Arc::new(Field::new(
@@ -117,8 +99,22 @@ impl MetadataDecorator {
             None
         };
 
+        let standard_count = metadata_fields.len();
         let mut tags = Vec::with_capacity(config.tags.len());
         for (key, value) in &config.tags {
+            if key.is_empty() {
+                return Err(Error::config(
+                    "extraction metadata tag key must not be empty",
+                ));
+            }
+            if metadata_fields[..standard_count]
+                .iter()
+                .any(|f| f.name() == key)
+            {
+                return Err(Error::config(format!(
+                    "extraction metadata tag '{key}' collides with standard metadata column"
+                )));
+            }
             metadata_fields.push(Arc::new(Field::new(key, DataType::Utf8, false)));
             tags.push((key.clone(), value.clone()));
         }
