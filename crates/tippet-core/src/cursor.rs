@@ -13,12 +13,176 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 
+const DATE_FORMAT: &str = "%Y-%m-%d";
+const NAIVE_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f";
+
 /// Persisted high-water mark for an incremental `Pipeline`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub pipeline_id: String,
     pub last_extracted_at: DateTime<Utc>,
     pub cursor_value: Option<Value>,
+}
+
+/// Supported Arrow column types for `cursor_column` tracking, parsed once from
+/// `DataType` so JSON decoding and array extraction share exhaustive handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorType {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float32,
+    Float64,
+    Utf8,
+    LargeUtf8,
+    Date32,
+    Date64,
+    TimestampUtc(TimeUnit),
+    TimestampNaive(TimeUnit),
+    Decimal128 { scale: i8 },
+}
+
+impl CursorType {
+    fn from_data_type(data_type: &DataType) -> Option<Self> {
+        match data_type {
+            DataType::Int8 => Some(Self::Int8),
+            DataType::Int16 => Some(Self::Int16),
+            DataType::Int32 => Some(Self::Int32),
+            DataType::Int64 => Some(Self::Int64),
+            DataType::UInt8 => Some(Self::UInt8),
+            DataType::UInt16 => Some(Self::UInt16),
+            DataType::UInt32 => Some(Self::UInt32),
+            DataType::UInt64 => Some(Self::UInt64),
+            DataType::Float32 => Some(Self::Float32),
+            DataType::Float64 => Some(Self::Float64),
+            DataType::Utf8 => Some(Self::Utf8),
+            DataType::LargeUtf8 => Some(Self::LargeUtf8),
+            DataType::Date32 => Some(Self::Date32),
+            DataType::Date64 => Some(Self::Date64),
+            DataType::Timestamp(unit, Some(_)) => Some(Self::TimestampUtc(*unit)),
+            DataType::Timestamp(unit, None) => Some(Self::TimestampNaive(*unit)),
+            DataType::Decimal128(_, scale) => Some(Self::Decimal128 { scale: *scale }),
+            _ => None,
+        }
+    }
+
+    fn parse_json(self, value: &Value) -> Option<CursorScalar> {
+        match self {
+            Self::Int8 | Self::Int16 | Self::Int32 | Self::Int64 => {
+                value.as_i64().map(CursorScalar::Int)
+            }
+            Self::UInt8 | Self::UInt16 | Self::UInt32 | Self::UInt64 => {
+                value.as_u64().map(CursorScalar::UInt)
+            }
+            Self::Float32 | Self::Float64 => value
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .map(CursorScalar::Float),
+            Self::Utf8 | Self::LargeUtf8 => {
+                value.as_str().map(|s| CursorScalar::Utf8(s.to_string()))
+            }
+            Self::Date32 | Self::Date64 => value
+                .as_str()
+                .and_then(|s| NaiveDate::parse_from_str(s, DATE_FORMAT).ok())
+                .map(CursorScalar::Date),
+            Self::TimestampUtc(unit) => value
+                .as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| CursorScalar::TimestampUtc(dt.with_timezone(&Utc), unit)),
+            Self::TimestampNaive(_) => value
+                .as_str()
+                .and_then(|s| NaiveDateTime::parse_from_str(s, NAIVE_TIMESTAMP_FORMAT).ok())
+                .map(CursorScalar::TimestampNaive),
+            Self::Decimal128 { scale } => value
+                .as_str()
+                .and_then(|s| parse_decimal(s, scale))
+                .map(|v| CursorScalar::Decimal { value: v, scale }),
+        }
+    }
+
+    fn max_in_array(self, array: &dyn Array) -> Result<Option<CursorScalar>> {
+        if array.is_empty() || array.null_count() == array.len() {
+            return Ok(None);
+        }
+
+        match self {
+            Self::Int8 => Ok(downcast_max!(array, Int8Array).map(|v| CursorScalar::Int(v as i64))),
+            Self::Int16 => {
+                Ok(downcast_max!(array, Int16Array).map(|v| CursorScalar::Int(v as i64)))
+            }
+            Self::Int32 => {
+                Ok(downcast_max!(array, Int32Array).map(|v| CursorScalar::Int(v as i64)))
+            }
+            Self::Int64 => Ok(downcast_max!(array, Int64Array).map(CursorScalar::Int)),
+            Self::UInt8 => {
+                Ok(downcast_max!(array, UInt8Array).map(|v| CursorScalar::UInt(v as u64)))
+            }
+            Self::UInt16 => {
+                Ok(downcast_max!(array, UInt16Array).map(|v| CursorScalar::UInt(v as u64)))
+            }
+            Self::UInt32 => {
+                Ok(downcast_max!(array, UInt32Array).map(|v| CursorScalar::UInt(v as u64)))
+            }
+            Self::UInt64 => Ok(downcast_max!(array, UInt64Array).map(CursorScalar::UInt)),
+            Self::Float32 => {
+                let arr = array.as_any().downcast_ref::<Float32Array>().unwrap();
+                max_finite_float(arr.iter().flatten().map(f64::from))
+            }
+            Self::Float64 => {
+                let arr = array.as_any().downcast_ref::<Float64Array>().unwrap();
+                max_finite_float(arr.iter().flatten())
+            }
+            Self::Utf8 => {
+                Ok(downcast_max!(array, StringArray).map(|s| CursorScalar::Utf8(s.to_string())))
+            }
+            Self::LargeUtf8 => {
+                Ok(downcast_max!(array, LargeStringArray)
+                    .map(|s| CursorScalar::Utf8(s.to_string())))
+            }
+            Self::Date32 => {
+                let Some(days) = downcast_max!(array, Date32Array) else {
+                    return Ok(None);
+                };
+                let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+                let date = epoch
+                    .checked_add_signed(chrono::Duration::days(days as i64))
+                    .ok_or_else(|| Error::config(format!("out-of-range Date32 value: {days}")))?;
+                Ok(Some(CursorScalar::Date(date)))
+            }
+            Self::Date64 => {
+                let Some(ms) = downcast_max!(array, Date64Array) else {
+                    return Ok(None);
+                };
+                let dt = DateTime::from_timestamp_millis(ms)
+                    .ok_or_else(|| Error::config(format!("out-of-range Date64 value: {ms}")))?;
+                Ok(Some(CursorScalar::Date(dt.date_naive())))
+            }
+            Self::TimestampUtc(unit) => {
+                let Some(raw) = max_timestamp_raw(array, unit) else {
+                    return Ok(None);
+                };
+                Ok(Some(CursorScalar::TimestampUtc(
+                    timestamp_to_utc(raw, unit)?,
+                    unit,
+                )))
+            }
+            Self::TimestampNaive(unit) => {
+                let Some(raw) = max_timestamp_raw(array, unit) else {
+                    return Ok(None);
+                };
+                Ok(Some(CursorScalar::TimestampNaive(
+                    timestamp_to_utc(raw, unit)?.naive_utc(),
+                )))
+            }
+            Self::Decimal128 { scale } => Ok(downcast_max!(array, Decimal128Array)
+                .map(|v| CursorScalar::Decimal { value: v, scale })),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +229,7 @@ impl CursorScalar {
                 .map(Value::Number)
                 .ok_or_else(|| Error::config(format!("non-finite float cursor value: {v}"))),
             Self::Utf8(s) => Ok(Value::String(s.clone())),
-            Self::Date(d) => Ok(Value::String(d.format("%Y-%m-%d").to_string())),
+            Self::Date(d) => Ok(Value::String(d.format(DATE_FORMAT).to_string())),
             Self::TimestampUtc(dt, unit) => {
                 let fmt = match unit {
                     TimeUnit::Second => SecondsFormat::Secs,
@@ -76,46 +240,9 @@ impl CursorScalar {
                 Ok(Value::String(dt.to_rfc3339_opts(fmt, true)))
             }
             Self::TimestampNaive(dt) => {
-                Ok(Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()))
+                Ok(Value::String(dt.format(NAIVE_TIMESTAMP_FORMAT).to_string()))
             }
             Self::Decimal { value, scale } => Ok(Value::String(format_decimal(*value, *scale))),
-        }
-    }
-
-    fn from_json(value: &Value, data_type: &DataType) -> Option<Self> {
-        match data_type {
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                value.as_i64().map(Self::Int)
-            }
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                value.as_u64().map(Self::UInt)
-            }
-            DataType::Float32 | DataType::Float64 => {
-                value.as_f64().filter(|v| v.is_finite()).map(Self::Float)
-            }
-            DataType::Utf8 | DataType::LargeUtf8 => {
-                value.as_str().map(|s| Self::Utf8(s.to_string()))
-            }
-            DataType::Date32 | DataType::Date64 => value
-                .as_str()
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                .map(Self::Date),
-            DataType::Timestamp(unit, Some(_)) => value
-                .as_str()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| Self::TimestampUtc(dt.with_timezone(&Utc), *unit)),
-            DataType::Timestamp(_, None) => value
-                .as_str()
-                .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok())
-                .map(Self::TimestampNaive),
-            DataType::Decimal128(_, scale) => value
-                .as_str()
-                .and_then(|s| parse_decimal(s, *scale))
-                .map(|v| Self::Decimal {
-                    value: v,
-                    scale: *scale,
-                }),
-            _ => None,
         }
     }
 }
@@ -126,7 +253,10 @@ fn format_decimal(value: i128, scale: i8) -> String {
     let sign = if negative { "-" } else { "" };
 
     if scale <= 0 {
-        let zeros = "0".repeat((-scale) as usize);
+        if abs == 0 {
+            return "0".to_string();
+        }
+        let zeros = "0".repeat(i16::from(scale).unsigned_abs() as usize);
         return format!("{sign}{abs}{zeros}");
     }
 
@@ -173,7 +303,10 @@ fn parse_decimal(s: &str, scale: i8) -> Option<i128> {
         if !frac_part.is_empty() {
             return None;
         }
-        let trim = (-scale) as usize;
+        if int_part.chars().all(|c| c == '0') {
+            return Some(0);
+        }
+        let trim = i16::from(scale).unsigned_abs() as usize;
         if int_part.len() <= trim || !int_part[int_part.len() - trim..].chars().all(|c| c == '0') {
             return None;
         }
@@ -182,28 +315,6 @@ fn parse_decimal(s: &str, scale: i8) -> Option<i128> {
 
     let mag: i128 = combined.parse().ok()?;
     Some(if negative { -mag } else { mag })
-}
-
-fn is_supported_cursor_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-            | DataType::Decimal128(_, _)
-    )
 }
 
 fn timestamp_to_utc(value: i64, unit: TimeUnit) -> Result<DateTime<Utc>> {
@@ -244,90 +355,14 @@ macro_rules! downcast_max {
     };
 }
 
-fn max_in_array(array: &dyn Array) -> Result<Option<CursorScalar>> {
-    if array.is_empty() || array.null_count() == array.len() {
-        return Ok(None);
-    }
+use downcast_max;
 
-    match array.data_type() {
-        DataType::Int8 => Ok(downcast_max!(array, Int8Array).map(|v| CursorScalar::Int(v as i64))),
-        DataType::Int16 => {
-            Ok(downcast_max!(array, Int16Array).map(|v| CursorScalar::Int(v as i64)))
-        }
-        DataType::Int32 => {
-            Ok(downcast_max!(array, Int32Array).map(|v| CursorScalar::Int(v as i64)))
-        }
-        DataType::Int64 => Ok(downcast_max!(array, Int64Array).map(CursorScalar::Int)),
-        DataType::UInt8 => {
-            Ok(downcast_max!(array, UInt8Array).map(|v| CursorScalar::UInt(v as u64)))
-        }
-        DataType::UInt16 => {
-            Ok(downcast_max!(array, UInt16Array).map(|v| CursorScalar::UInt(v as u64)))
-        }
-        DataType::UInt32 => {
-            Ok(downcast_max!(array, UInt32Array).map(|v| CursorScalar::UInt(v as u64)))
-        }
-        DataType::UInt64 => Ok(downcast_max!(array, UInt64Array).map(CursorScalar::UInt)),
-        DataType::Float32 => {
-            let arr = array.as_any().downcast_ref::<Float32Array>().unwrap();
-            max_finite_float(arr.iter().flatten().map(f64::from))
-        }
-        DataType::Float64 => {
-            let arr = array.as_any().downcast_ref::<Float64Array>().unwrap();
-            max_finite_float(arr.iter().flatten())
-        }
-        DataType::Utf8 => {
-            Ok(downcast_max!(array, StringArray).map(|s| CursorScalar::Utf8(s.to_string())))
-        }
-        DataType::LargeUtf8 => {
-            Ok(downcast_max!(array, LargeStringArray).map(|s| CursorScalar::Utf8(s.to_string())))
-        }
-        DataType::Date32 => {
-            let Some(days) = downcast_max!(array, Date32Array) else {
-                return Ok(None);
-            };
-            let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-            let date = epoch
-                .checked_add_signed(chrono::Duration::days(days as i64))
-                .ok_or_else(|| Error::config(format!("out-of-range Date32 value: {days}")))?;
-            Ok(Some(CursorScalar::Date(date)))
-        }
-        DataType::Date64 => {
-            let Some(ms) = downcast_max!(array, Date64Array) else {
-                return Ok(None);
-            };
-            let dt = DateTime::from_timestamp_millis(ms)
-                .ok_or_else(|| Error::config(format!("out-of-range Date64 value: {ms}")))?;
-            Ok(Some(CursorScalar::Date(dt.date_naive())))
-        }
-        DataType::Timestamp(unit, tz) => {
-            let raw_max = match unit {
-                TimeUnit::Second => downcast_max!(array, TimestampSecondArray),
-                TimeUnit::Millisecond => downcast_max!(array, TimestampMillisecondArray),
-                TimeUnit::Microsecond => downcast_max!(array, TimestampMicrosecondArray),
-                TimeUnit::Nanosecond => downcast_max!(array, TimestampNanosecondArray),
-            };
-            let Some(raw) = raw_max else {
-                return Ok(None);
-            };
-            let utc = timestamp_to_utc(raw, *unit)?;
-            if tz.is_some() {
-                Ok(Some(CursorScalar::TimestampUtc(utc, *unit)))
-            } else {
-                Ok(Some(CursorScalar::TimestampNaive(utc.naive_utc())))
-            }
-        }
-        DataType::Decimal128(_, scale) => {
-            Ok(
-                downcast_max!(array, Decimal128Array).map(|v| CursorScalar::Decimal {
-                    value: v,
-                    scale: *scale,
-                }),
-            )
-        }
-        other => Err(Error::config(format!(
-            "unsupported cursor_column data type: {other}"
-        ))),
+fn max_timestamp_raw(array: &dyn Array, unit: TimeUnit) -> Option<i64> {
+    match unit {
+        TimeUnit::Second => downcast_max!(array, TimestampSecondArray),
+        TimeUnit::Millisecond => downcast_max!(array, TimestampMillisecondArray),
+        TimeUnit::Microsecond => downcast_max!(array, TimestampMicrosecondArray),
+        TimeUnit::Nanosecond => downcast_max!(array, TimestampNanosecondArray),
     }
 }
 
@@ -336,8 +371,8 @@ fn max_in_array(array: &dyn Array) -> Result<Option<CursorScalar>> {
 pub(crate) struct CursorTracker {
     column: String,
     data_type: DataType,
-    prior_value: Option<Value>,
-    prior_scalar: Option<CursorScalar>,
+    cursor_type: CursorType,
+    prior: Option<(Value, CursorScalar)>,
     observed_max: Option<CursorScalar>,
 }
 
@@ -349,38 +384,34 @@ impl CursorTracker {
             ))
         })?;
         let data_type = schema.field(idx).data_type().clone();
-        if !is_supported_cursor_type(&data_type) {
-            return Err(Error::config(format!(
+        let cursor_type = CursorType::from_data_type(&data_type).ok_or_else(|| {
+            Error::config(format!(
                 "cursor_column '{column}' has unsupported data type {data_type}"
-            )));
-        }
+            ))
+        })?;
 
         Ok(Self {
             column,
             data_type,
-            prior_value: None,
-            prior_scalar: None,
+            cursor_type,
+            prior: None,
             observed_max: None,
         })
     }
 
     pub(crate) fn seed_prior(&mut self, prior_value: Option<Value>) -> Result<()> {
-        match prior_value {
+        self.prior = match prior_value {
             Some(v) => {
-                let parsed = CursorScalar::from_json(&v, &self.data_type).ok_or_else(|| {
+                let parsed = self.cursor_type.parse_json(&v).ok_or_else(|| {
                     Error::config(format!(
                         "persisted cursor_value {v} is incompatible with cursor_column '{}' of type {}",
                         self.column, self.data_type
                     ))
                 })?;
-                self.prior_value = Some(v);
-                self.prior_scalar = Some(parsed);
+                Some((v, parsed))
             }
-            None => {
-                self.prior_value = None;
-                self.prior_scalar = None;
-            }
-        }
+            None => None,
+        };
         Ok(())
     }
 
@@ -402,7 +433,7 @@ impl CursorTracker {
             )));
         }
 
-        if let Some(batch_max) = max_in_array(col.as_ref())? {
+        if let Some(batch_max) = self.cursor_type.max_in_array(col.as_ref())? {
             let should_replace = match &self.observed_max {
                 Some(current) => {
                     matches!(batch_max.cmp_same_kind(current), Some(Ordering::Greater))
@@ -418,13 +449,16 @@ impl CursorTracker {
 
     pub(crate) fn finish(self) -> Result<Option<Value>> {
         let Some(observed) = self.observed_max else {
-            return Ok(self.prior_value);
+            return Ok(self.prior.map(|(v, _)| v));
         };
 
-        if let Some(ref prior) = self.prior_scalar
-            && !matches!(observed.cmp_same_kind(prior), Some(Ordering::Greater))
+        if let Some((prior_val, prior_scalar)) = self.prior
+            && !matches!(
+                observed.cmp_same_kind(&prior_scalar),
+                Some(Ordering::Greater)
+            )
         {
-            return Ok(self.prior_value);
+            return Ok(Some(prior_val));
         }
 
         Ok(Some(observed.to_json()?))

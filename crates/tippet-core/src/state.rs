@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -37,26 +37,57 @@ fn lock_for_path(path: &Path) -> Arc<Mutex<()>> {
     Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
+/// Canonicalize the deepest existing ancestor of `path` and re-attach any
+/// not-yet-created trailing components lexically. This produces the same key
+/// before and after parent directories or the state file are created, even
+/// across symlinks (e.g. macOS `/tmp` -> `/private/tmp`) or `.`/`..` segments.
 fn normalize_lock_key(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = fs::canonicalize(if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        })
-    {
-        return canon_parent.join(name);
-    }
-    if path.is_absolute() {
+    let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
         cwd.join(path)
     } else {
         path.to_path_buf()
+    };
+
+    let lexical = lexical_clean(&abs);
+    if let Ok(canon) = fs::canonicalize(&lexical) {
+        return canon;
     }
+
+    let mut tail = Vec::new();
+    let mut cur = lexical.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let parent = parent_dir(cur);
+        if parent == cur {
+            break;
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut result = canon_parent;
+            for part in tail.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        cur = parent;
+    }
+
+    lexical
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Configured **State Store** backend for a `Pipeline`.

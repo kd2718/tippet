@@ -130,15 +130,30 @@ async fn file_state_store_handles_concurrent_writes_without_losing_updates() {
 #[tokio::test]
 async fn separate_file_state_store_instances_on_same_path_synchronize_writes() {
     let dir = TempDir::new().unwrap();
-    let state_path = dir.path().join("shared.json");
+    // Use a nested path whose parent does not exist yet to verify lock-key
+    // stability before and after parent directory creation.
+    let state_path = dir.path().join("nested").join("shared.json");
+
+    // Pre-create one instance before the directory exists, and another after
+    // the first write creates the directory.
+    let pre_existing_store = FileStateStore::new(&state_path);
+    pre_existing_store
+        .set(&sample_cursor("pipe_pre", 1_700_000_000, Some(json!(0))))
+        .await
+        .unwrap();
 
     let mut handles = Vec::new();
+    let pre = Arc::new(pre_existing_store);
     for i in 0..16i64 {
         let path = state_path.clone();
+        let pre = Arc::clone(&pre);
         handles.push(tokio::spawn(async move {
-            let store = FileStateStore::new(path);
-            let cursor = sample_cursor(&format!("pipe_{i}"), 1_700_000_000 + i, Some(json!(i)));
-            store.set(&cursor).await.unwrap();
+            let cursor = sample_cursor(&format!("pipe_{i}"), 1_700_000_001 + i, Some(json!(i)));
+            if i % 2 == 0 {
+                pre.set(&cursor).await.unwrap();
+            } else {
+                FileStateStore::new(path).set(&cursor).await.unwrap();
+            }
         }));
     }
     for handle in handles {
@@ -146,6 +161,15 @@ async fn separate_file_state_store_instances_on_same_path_synchronize_writes() {
     }
 
     let verifier = FileStateStore::new(&state_path);
+    assert_eq!(
+        verifier
+            .get("pipe_pre")
+            .await
+            .unwrap()
+            .expect("initial cursor should be preserved")
+            .cursor_value,
+        Some(json!(0))
+    );
     for i in 0..16i64 {
         let loaded = verifier
             .get(&format!("pipe_{i}"))
