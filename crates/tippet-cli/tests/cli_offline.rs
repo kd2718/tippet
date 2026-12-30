@@ -377,3 +377,534 @@ path = "/tmp/out"
         .expect("none backend should succeed");
     assert_eq!(expanded[0].state.backend, ResolvedStateBackend::None);
 }
+
+// --- Slice 4: ConnectorRegistry & runner integration tests ---
+
+use std::any::Any;
+use std::fs::File;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use futures_util::stream;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use tempfile::TempDir;
+use tippet_cli::config::{ResolvedSink, ResolvedSource};
+use tippet_cli::registry::{ConnectorFactory, ConnectorRegistry};
+use tippet_cli::runner::{RunOptions, execute_run};
+use tippet_core::{
+    Error as CoreError, ExtractOptions, FileStateStore, RecordBatchStream, Source, StateStore,
+    async_trait,
+};
+
+fn fake_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]))
+}
+
+fn fake_batch(ids: &[i64], names: &[&str]) -> RecordBatch {
+    RecordBatch::try_new(
+        fake_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(names.to_vec())),
+        ],
+    )
+    .expect("valid batch")
+}
+
+#[derive(Debug)]
+struct FakeErr(&'static str);
+impl std::fmt::Display for FakeErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for FakeErr {}
+
+struct FakeTableSource {
+    batches: Vec<RecordBatch>,
+    fail_table: bool,
+    delay: Duration,
+    schema_calls: Arc<AtomicUsize>,
+    extract_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Source for FakeTableSource {
+    async fn schema(&self) -> tippet_core::Result<SchemaRef> {
+        self.schema_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(fake_schema())
+    }
+
+    async fn extract(&self, _options: ExtractOptions) -> tippet_core::Result<RecordBatchStream> {
+        self.extract_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = self.delay;
+        let fail = self.fail_table;
+        let batches = self.batches.clone();
+        Ok(Box::pin(stream::unfold(
+            (batches.into_iter(), fail, delay, false),
+            |(mut iter, fail, delay, done)| async move {
+                if done {
+                    return None;
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                match iter.next() {
+                    Some(b) => Some((Ok(b), (iter, fail, delay, false))),
+                    None if fail => Some((
+                        Err(CoreError::source(FakeErr("simulated source failure"))),
+                        (iter, fail, delay, true),
+                    )),
+                    None => None,
+                }
+            },
+        )))
+    }
+}
+
+struct FakeSourceFactory {
+    tables: HashMap<String, Vec<RecordBatch>>,
+    fail_tables: Vec<String>,
+    delays: HashMap<String, Duration>,
+    schema_calls: Arc<AtomicUsize>,
+    extract_calls: Arc<AtomicUsize>,
+    started: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeSourceFactory {
+    fn new(tables: HashMap<String, Vec<RecordBatch>>) -> Self {
+        Self {
+            tables,
+            fail_tables: Vec::new(),
+            delays: HashMap::new(),
+            schema_calls: Arc::new(AtomicUsize::new(0)),
+            extract_calls: Arc::new(AtomicUsize::new(0)),
+            started: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl ConnectorFactory for FakeSourceFactory {
+    fn connector_type(&self) -> &'static str {
+        "fake"
+    }
+
+    fn build_source(
+        &self,
+        _conn: Option<&Arc<dyn Any + Send + Sync>>,
+        source: &ResolvedSource,
+    ) -> Result<Box<dyn Source>, CliError> {
+        let table = source
+            .table
+            .clone()
+            .ok_or_else(|| CliError::config("fake source requires table"))?;
+        self.started.lock().unwrap().push(table.clone());
+        let batches = self.tables.get(&table).cloned().unwrap_or_default();
+        let fail_table = self.fail_tables.contains(&table);
+        let delay = self.delays.get(&table).copied().unwrap_or(Duration::ZERO);
+        Ok(Box::new(FakeTableSource {
+            batches,
+            fail_table,
+            delay,
+            schema_calls: Arc::clone(&self.schema_calls),
+            extract_calls: Arc::clone(&self.extract_calls),
+        }))
+    }
+
+    fn build_sink(
+        &self,
+        _conn: Option<&Arc<dyn Any + Send + Sync>>,
+        _sink: &ResolvedSink,
+    ) -> Result<tippet_cli::registry::BuiltSink, CliError> {
+        Err(CliError::config("fake connector does not provide a sink"))
+    }
+}
+
+fn read_parquet_row_count(dir: &Path) -> u64 {
+    let mut rows = 0u64;
+    for entry in std::fs::read_dir(dir).expect("read_dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("parquet") {
+            let file = File::open(&path).expect("open parquet");
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+                .expect("builder")
+                .build()
+                .expect("reader");
+            for batch in reader {
+                rows += batch.expect("batch").num_rows() as u64;
+            }
+        }
+    }
+    rows
+}
+
+#[tokio::test]
+async fn runner_executes_expanded_multi_table_pipelines_with_stats_and_state() {
+    let tmp = TempDir::new().expect("temp dir");
+    let out_dir = tmp.path().join("warehouse");
+    let state_file = tmp.path().join("state.json");
+
+    let raw = format!(
+        r#"
+concurrency = 2
+[state]
+enabled = true
+backend = "file"
+path = "{}"
+
+[[pipelines]]
+name = "demo"
+tables = ["orders", "users"]
+[pipelines.source]
+type = "fake"
+cursor_column = "id"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+max_rows_per_file = 2
+"#,
+        state_file.display(),
+        out_dir.display()
+    );
+
+    let cfg = load_config_from_str(&raw, &lookup_from(&[])).expect("parse");
+    let mut tables = HashMap::new();
+    tables.insert(
+        "orders".into(),
+        vec![fake_batch(&[1, 2, 3, 4, 5], &["a", "b", "c", "d", "e"])],
+    );
+    tables.insert("users".into(), vec![fake_batch(&[10, 20], &["u1", "u2"])]);
+
+    let mut registry = ConnectorRegistry::with_builtins();
+    registry.register(Arc::new(FakeSourceFactory::new(tables)));
+
+    let report = execute_run(&cfg, &registry, &RunOptions::default())
+        .await
+        .expect("run should succeed");
+    assert!(!report.any_failed());
+    assert_eq!(report.outcomes.len(), 2);
+
+    let orders = report
+        .outcomes
+        .iter()
+        .find(|o| o.name == "demo.orders")
+        .unwrap();
+    assert!(orders.succeeded);
+    assert_eq!(orders.rows_extracted, 5);
+    assert_eq!(orders.files_written, 3);
+    assert!(orders.bytes_written > 0);
+    assert_eq!(
+        orders.cursor.as_ref().and_then(|c| c.cursor_value.as_ref()),
+        Some(&serde_json::json!(5))
+    );
+    assert_eq!(read_parquet_row_count(&out_dir.join("orders")), 5);
+
+    let users = report
+        .outcomes
+        .iter()
+        .find(|o| o.name == "demo.users")
+        .unwrap();
+    assert!(users.succeeded);
+    assert_eq!(users.rows_extracted, 2);
+    assert_eq!(users.files_written, 1);
+    assert!(users.bytes_written > 0);
+    assert_eq!(read_parquet_row_count(&out_dir.join("users")), 2);
+
+    let store = FileStateStore::new(&state_file);
+    assert_eq!(
+        store.get("demo.orders").await.unwrap().unwrap().cursor_value,
+        Some(serde_json::json!(5))
+    );
+    assert_eq!(
+        store.get("demo.users").await.unwrap().unwrap().cursor_value,
+        Some(serde_json::json!(20))
+    );
+}
+
+#[tokio::test]
+async fn runner_isolates_failures_by_default_and_supports_fail_fast_only_and_dry_run() {
+    let tmp = TempDir::new().expect("temp dir");
+    let out_dir = tmp.path().join("warehouse");
+    let state_file = tmp.path().join("state.json");
+
+    let raw = format!(
+        r#"
+concurrency = 1
+[state]
+enabled = true
+backend = "file"
+path = "{}"
+
+[[pipelines]]
+tables = ["good1", "bad", "good2"]
+[pipelines.source]
+type = "fake"
+cursor_column = "id"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+"#,
+        state_file.display(),
+        out_dir.display()
+    );
+    let cfg = load_config_from_str(&raw, &lookup_from(&[])).expect("parse");
+
+    let mut tables = HashMap::new();
+    tables.insert("good1".into(), vec![fake_batch(&[1, 2], &["a", "b"])]);
+    tables.insert("bad".into(), vec![fake_batch(&[99], &["x"])]);
+    tables.insert("good2".into(), vec![fake_batch(&[3], &["c"])]);
+
+    // 1. --dry-run validates schemas without writing files or state
+    let mut dry_factory = FakeSourceFactory::new(tables.clone());
+    let dry_schema_calls = Arc::clone(&dry_factory.schema_calls);
+    let dry_extract_calls = Arc::clone(&dry_factory.extract_calls);
+    dry_factory.fail_tables.push("bad".into());
+    let mut dry_reg = ConnectorRegistry::with_builtins();
+    dry_reg.register(Arc::new(dry_factory));
+
+    let dry_report = execute_run(
+        &cfg,
+        &dry_reg,
+        &RunOptions {
+            dry_run: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("dry run should succeed");
+    assert!(!dry_report.any_failed());
+    assert_eq!(dry_schema_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(dry_extract_calls.load(Ordering::SeqCst), 0);
+    assert!(!out_dir.exists());
+    assert!(!state_file.exists());
+
+    // 2. Default failure isolation: good1 & good2 succeed while bad fails
+    let mut iso_factory = FakeSourceFactory::new(tables.clone());
+    iso_factory.fail_tables.push("bad".into());
+    let mut iso_reg = ConnectorRegistry::with_builtins();
+    iso_reg.register(Arc::new(iso_factory));
+
+    let iso_report = execute_run(&cfg, &iso_reg, &RunOptions::default())
+        .await
+        .expect("runner returns report with per-pipeline outcomes");
+    assert!(iso_report.any_failed());
+    assert_eq!(iso_report.outcomes.len(), 3);
+    assert!(iso_report.outcomes.iter().find(|o| o.name == "good1").unwrap().succeeded);
+    assert!(!iso_report.outcomes.iter().find(|o| o.name == "bad").unwrap().succeeded);
+    assert!(iso_report.outcomes.iter().find(|o| o.name == "good2").unwrap().succeeded);
+    assert_eq!(read_parquet_row_count(&out_dir.join("good1")), 2);
+    assert_eq!(read_parquet_row_count(&out_dir.join("good2")), 1);
+    assert!(!out_dir.join("bad").exists());
+    let store = FileStateStore::new(&state_file);
+    assert!(store.get("good1").await.unwrap().is_some());
+    assert!(store.get("good2").await.unwrap().is_some());
+    assert!(store.get("bad").await.unwrap().is_none());
+
+    // 3. --fail-fast with concurrency=1 stops before starting good2
+    let ff_out = tmp.path().join("ff_warehouse");
+    let ff_raw = format!(
+        r#"
+concurrency = 1
+[[pipelines]]
+tables = ["good1", "bad", "good2"]
+[pipelines.source]
+type = "fake"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+"#,
+        ff_out.display()
+    );
+    let ff_cfg = load_config_from_str(&ff_raw, &lookup_from(&[])).expect("parse");
+    let mut ff_factory = FakeSourceFactory::new(tables.clone());
+    ff_factory.fail_tables.push("bad".into());
+    let ff_started = Arc::clone(&ff_factory.started);
+    let mut ff_reg = ConnectorRegistry::with_builtins();
+    ff_reg.register(Arc::new(ff_factory));
+
+    let ff_report = execute_run(
+        &ff_cfg,
+        &ff_reg,
+        &RunOptions {
+            fail_fast: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("fail-fast returns report");
+    assert!(ff_report.any_failed());
+    assert!(
+        !ff_started.lock().unwrap().contains(&"good2".to_string()),
+        "fail-fast must not launch remaining pipeline after failure"
+    );
+
+    // 4. --only executes only the named pipeline
+    let only_out = tmp.path().join("only_warehouse");
+    let only_raw = format!(
+        r#"
+[[pipelines]]
+tables = ["good1", "bad", "good2"]
+[pipelines.source]
+type = "fake"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+"#,
+        only_out.display()
+    );
+    let only_cfg = load_config_from_str(&only_raw, &lookup_from(&[])).expect("parse");
+    let mut only_factory = FakeSourceFactory::new(tables);
+    only_factory.fail_tables.push("bad".into());
+    let mut only_reg = ConnectorRegistry::with_builtins();
+    only_reg.register(Arc::new(only_factory));
+
+    let only_report = execute_run(
+        &only_cfg,
+        &only_reg,
+        &RunOptions {
+            only: vec!["good2".into()],
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("only run should succeed");
+    assert!(!only_report.any_failed());
+    assert_eq!(only_report.outcomes.len(), 1);
+    assert_eq!(only_report.outcomes[0].name, "good2");
+    assert_eq!(read_parquet_row_count(&only_out.join("good2")), 1);
+}
+
+// --- Slice 5: `tippet` CLI binary tests ---
+
+use std::process::Command;
+
+fn tippet_bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tippet"))
+}
+
+#[test]
+fn cli_help_lists_expected_flags() {
+    let top = tippet_bin().arg("--help").output().expect("run --help");
+    assert!(top.status.success());
+    let top_out = String::from_utf8_lossy(&top.stdout);
+    assert!(top_out.contains("run"), "expected 'run' subcommand in: {top_out}");
+
+    let run = tippet_bin()
+        .args(["run", "--help"])
+        .output()
+        .expect("run run --help");
+    assert!(run.status.success());
+    let run_out = String::from_utf8_lossy(&run.stdout);
+    for flag in ["--only", "--dry-run", "--fail-fast", "--log-format"] {
+        assert!(run_out.contains(flag), "missing {flag} in: {run_out}");
+    }
+}
+
+#[test]
+fn cli_exits_with_code_2_on_missing_config_missing_env_var_and_unknown_only() {
+    let tmp = TempDir::new().expect("temp dir");
+
+    // Missing config file
+    let missing = tippet_bin()
+        .args(["run", tmp.path().join("nope.toml").to_str().unwrap()])
+        .output()
+        .expect("run missing config");
+    assert_eq!(missing.status.code(), Some(2));
+
+    // Missing env var + JSON log format
+    let missing_env_cfg = tmp.path().join("missing_env.toml");
+    std::fs::write(
+        &missing_env_cfg,
+        r#"
+[connections.pg]
+type = "postgres"
+url = "${TIPPET_DEFINITELY_MISSING_ENV_VAR_XYZ}"
+[[pipelines]]
+name = "a"
+[pipelines.source]
+connection = "pg"
+table = "actor"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/out"
+"#,
+    )
+    .unwrap();
+
+    let missing_env = tippet_bin()
+        .args([
+            "run",
+            missing_env_cfg.to_str().unwrap(),
+            "--log-format",
+            "json",
+        ])
+        .env_remove("TIPPET_DEFINITELY_MISSING_ENV_VAR_XYZ")
+        .output()
+        .expect("run missing env");
+    assert_eq!(missing_env.status.code(), Some(2));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&missing_env.stdout),
+        String::from_utf8_lossy(&missing_env.stderr)
+    );
+    assert!(
+        combined.contains("TIPPET_DEFINITELY_MISSING_ENV_VAR_XYZ"),
+        "expected missing env var name in output: {combined}"
+    );
+    // Verify JSON log lines are valid JSON
+    let json_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&missing_env.stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(&missing_env.stderr).lines())
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("invalid JSON log line '{l}': {e}")))
+        .collect();
+    assert!(!json_lines.is_empty(), "expected at least one JSON log line");
+
+    // Unknown --only pipeline
+    let valid_cfg = tmp.path().join("valid.toml");
+    std::fs::write(
+        &valid_cfg,
+        r#"
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@localhost:5432/db"
+[[pipelines]]
+name = "actors"
+[pipelines.source]
+connection = "pg"
+table = "actor"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/out"
+"#,
+    )
+    .unwrap();
+
+    let bad_only = tippet_bin()
+        .args([
+            "run",
+            valid_cfg.to_str().unwrap(),
+            "--only",
+            "nonexistent",
+        ])
+        .output()
+        .expect("run unknown --only");
+    assert_eq!(bad_only.status.code(), Some(2));
+    let only_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_only.stdout),
+        String::from_utf8_lossy(&bad_only.stderr)
+    );
+    assert!(
+        only_out.contains("nonexistent"),
+        "expected unknown pipeline name in output: {only_out}"
+    );
+}
