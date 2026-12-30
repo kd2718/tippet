@@ -1139,6 +1139,39 @@ enabled = false
     // Pipeline "b" explicitly disables both state and extraction_metadata
     assert!(!expanded[1].state.is_active());
     assert!(!expanded[1].extraction_metadata.enabled);
+
+    // Per-pipeline explicit state.backend overrides global state.enabled = false
+    let override_raw = r#"
+[state]
+enabled = false
+
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@localhost:5432/db"
+
+[[pipelines]]
+name = "opt_in"
+[pipelines.source]
+connection = "pg"
+table = "actor"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/out/opt_in"
+[pipelines.state]
+backend = "file"
+path = "/tmp/opt_in_state.json"
+"#;
+    let override_expanded = load_config_from_str(override_raw, &lookup_from(&[]))
+        .expect("parse")
+        .expand()
+        .expect("expand");
+    assert!(override_expanded[0].state.is_active());
+    assert_eq!(
+        override_expanded[0].state.backend,
+        ResolvedStateBackend::File {
+            path: PathBuf::from("/tmp/opt_in_state.json")
+        }
+    );
 }
 
 #[test]

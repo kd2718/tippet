@@ -91,25 +91,28 @@ impl ExtractionMetadataConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.include_extracted_at && source_schema.index_of(EXTRACTED_AT_COLUMN).is_ok() {
-            return Err(Error::SchemaCollision {
-                column: EXTRACTED_AT_COLUMN.to_string(),
-            });
-        }
-        if self.include_run_id && source_schema.index_of(RUN_ID_COLUMN).is_ok() {
-            return Err(Error::SchemaCollision {
-                column: RUN_ID_COLUMN.to_string(),
-            });
-        }
-        for key in self.tags.keys() {
-            if source_schema.index_of(key).is_ok() {
-                return Err(Error::SchemaCollision {
-                    column: key.clone(),
-                });
-            }
-        }
-        Ok(())
+        let standard = self
+            .include_extracted_at
+            .then_some(EXTRACTED_AT_COLUMN)
+            .into_iter()
+            .chain(self.include_run_id.then_some(RUN_ID_COLUMN));
+        let tags = self.tags.keys().map(String::as_str);
+        check_column_collisions(source_schema, standard.chain(tags))
     }
+}
+
+fn check_column_collisions<'a>(
+    source_schema: &Schema,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for column in columns {
+        if source_schema.index_of(column).is_ok() {
+            return Err(Error::SchemaCollision {
+                column: column.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Per-run batch decorator that stamps configured Extraction Metadata columns
@@ -168,14 +171,10 @@ impl MetadataDecorator {
     }
 
     pub(crate) fn check_schema(&self, source_schema: &Schema) -> Result<()> {
-        for field in &self.metadata_fields {
-            if source_schema.index_of(field.name()).is_ok() {
-                return Err(Error::SchemaCollision {
-                    column: field.name().clone(),
-                });
-            }
-        }
-        Ok(())
+        check_column_collisions(
+            source_schema,
+            self.metadata_fields.iter().map(|f| f.name().as_str()),
+        )
     }
 
     pub(crate) fn decorate_schema(&self, source_schema: &Schema) -> Result<SchemaRef> {

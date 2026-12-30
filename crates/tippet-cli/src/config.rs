@@ -803,19 +803,26 @@ impl TippetConfig {
             )));
         }
 
-        let explicit_enabled = pipeline_state
-            .and_then(|s| s.enabled)
-            .or(self.state.enabled);
-        let backend_kind = pipeline_state
-            .and_then(|s| s.backend)
-            .or(self.state.backend);
+        let pipeline_enabled = pipeline_state.and_then(|s| s.enabled);
+        let pipeline_backend = pipeline_state.and_then(|s| s.backend);
+        let backend_kind = pipeline_backend.or(self.state.backend);
 
-        let enabled = match explicit_enabled {
+        let enabled = match pipeline_enabled {
             Some(v) => v,
-            None => matches!(
-                backend_kind,
+            None if matches!(
+                pipeline_backend,
                 Some(StateBackendKind::File | StateBackendKind::Postgres)
-            ),
+            ) =>
+            {
+                true
+            }
+            None => match self.state.enabled {
+                Some(v) => v,
+                None => matches!(
+                    self.state.backend,
+                    Some(StateBackendKind::File | StateBackendKind::Postgres)
+                ),
+            },
         };
 
         if !enabled || backend_kind == Some(StateBackendKind::None) {
