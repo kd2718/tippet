@@ -188,7 +188,8 @@ path = "/tmp/warehouse"
     assert_eq!(pipelines[0].state.pipeline_id.as_deref(), Some("pagila.actor"));
 
     assert_eq!(pipelines[1].name, "pagila.analytics.rental");
-    assert_eq!(pipelines[1].source.table.as_deref(), Some("analytics.rental"));
+    assert_eq!(pipelines[1].source.schema.as_deref(), Some("analytics"));
+    assert_eq!(pipelines[1].source.table.as_deref(), Some("rental"));
     assert_eq!(
         pipelines[1].sink.settings.get("path").and_then(|v| v.as_str()),
         Some("/tmp/warehouse/rental")
@@ -376,6 +377,92 @@ path = "/tmp/out"
         .expand()
         .expect("none backend should succeed");
     assert_eq!(expanded[0].state.backend, ResolvedStateBackend::None);
+
+    // Duplicate Parquet leaf paths across schemas in multi-table expansion
+    let leaf_collision = r#"
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@localhost/db"
+[[pipelines]]
+tables = ["public.actor", "archive.actor"]
+[pipelines.source]
+connection = "pg"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/warehouse"
+"#;
+    let err = load_config_from_str(leaf_collision, &env)
+        .unwrap()
+        .expand()
+        .expect_err("colliding parquet leaf paths must fail");
+    assert!(err.to_string().contains("same parquet path"), "got: {err}");
+
+    // Invalid multi-dot or empty schema table identifier
+    for bad_table in ["a.b.c", ".actor", "public."] {
+        let raw = format!(
+            r#"
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@localhost/db"
+[[pipelines]]
+tables = ["{bad_table}"]
+[pipelines.source]
+connection = "pg"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/warehouse"
+"#
+        );
+        assert!(
+            load_config_from_str(&raw, &env).unwrap().expand().is_err(),
+            "expected invalid table '{bad_table}' to fail"
+        );
+    }
+
+    // Explicit empty/whitespace state.pipeline_id must fail instead of falling back
+    let empty_pid = r#"
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@localhost/db"
+[[pipelines]]
+name = "actors"
+[pipelines.source]
+connection = "pg"
+table = "actor"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/out"
+[pipelines.state]
+enabled = true
+pipeline_id = "   "
+"#;
+    assert!(
+        load_config_from_str(empty_pid, &env)
+            .unwrap()
+            .expand()
+            .is_err()
+    );
+
+    // Triple-dollar interpolation `$$${VAR}` emits literal `$` + interpolated value
+    let triple_dollar = r#"
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@localhost/db"
+[[pipelines]]
+name = "t"
+[pipelines.source]
+connection = "pg"
+query = "SELECT '$$${TAG}' AS tag"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/out"
+"#;
+    let td_cfg = load_config_from_str(triple_dollar, &lookup_from(&[("TAG", "ok")]))
+        .expect("triple dollar should parse");
+    assert_eq!(
+        td_cfg.expand().unwrap()[0].source.query.as_deref(),
+        Some("SELECT '$ok' AS tag")
+    );
 }
 
 // --- Slice 4: ConnectorRegistry & runner integration tests ---
@@ -907,4 +994,74 @@ path = "/tmp/out"
         only_out.contains("nonexistent"),
         "expected unknown pipeline name in output: {only_out}"
     );
+}
+
+#[test]
+fn cli_rejects_unknown_postgres_source_field_and_exits_code_1_on_runtime_failure() {
+    let tmp = TempDir::new().expect("temp dir");
+
+    // Unknown field in postgres source (typo) fails validation
+    let typo_cfg = tmp.path().join("typo.toml");
+    std::fs::write(
+        &typo_cfg,
+        r#"
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@127.0.0.1:1/db"
+[[pipelines]]
+name = "actors"
+[pipelines.source]
+connection = "pg"
+table = "actor"
+curser_column = "actor_id"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/out"
+"#,
+    )
+    .unwrap();
+
+    let typo_out = tippet_bin()
+        .args(["run", typo_cfg.to_str().unwrap(), "--dry-run"])
+        .output()
+        .expect("run typo config");
+    assert_eq!(typo_out.status.code(), Some(1));
+    let typo_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&typo_out.stdout),
+        String::from_utf8_lossy(&typo_out.stderr)
+    );
+    assert!(
+        typo_combined.contains("curser_column"),
+        "expected unknown field name in output: {typo_combined}"
+    );
+
+    // Valid config pointing at unreachable Postgres port -> exit code 1
+    let unreachable_cfg = tmp.path().join("unreachable.toml");
+    std::fs::write(
+        &unreachable_cfg,
+        format!(
+            r#"
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@127.0.0.1:1/db"
+[[pipelines]]
+name = "actors"
+[pipelines.source]
+connection = "pg"
+table = "actor"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+"#,
+            tmp.path().join("out").display()
+        ),
+    )
+    .unwrap();
+
+    let unreachable = tippet_bin()
+        .args(["run", unreachable_cfg.to_str().unwrap()])
+        .output()
+        .expect("run unreachable postgres");
+    assert_eq!(unreachable.status.code(), Some(1));
 }

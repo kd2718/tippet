@@ -174,6 +174,13 @@ impl ConnectorFactory for PostgresConnectorFactory {
         conn: Option<&Arc<dyn Any + Send + Sync>>,
         source: &ResolvedSource,
     ) -> Result<Box<dyn Source>, CliError> {
+        if let Some(unknown) = source.extra.keys().next() {
+            let keys: Vec<&str> = source.extra.keys().map(String::as_str).collect();
+            return Err(CliError::config(format!(
+                "unknown field(s) in postgres source config: {} (first: '{unknown}')",
+                keys.join(", ")
+            )));
+        }
         let pg_conn = downcast_pg_conn(conn, "source")?;
 
         let mut cfg = match (&source.table, &source.query) {

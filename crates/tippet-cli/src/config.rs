@@ -317,39 +317,37 @@ fn interpolate_str(
         }
 
         match chars.peek().copied() {
-            // Escaped literal `$${...}` -> `${...}`
             Some((_, '$')) => {
-                let mut lookahead = chars.clone();
-                lookahead.next();
-                if matches!(lookahead.peek(), Some((_, '{'))) {
-                    chars.next(); // consume second '$'
-                    chars.next(); // consume '{'
-                    out.push_str("${");
+                let mut dollar_count = 1usize;
+                while let Some((_, '$')) = chars.peek().copied() {
+                    chars.next();
+                    dollar_count += 1;
+                }
+                if matches!(chars.peek(), Some((_, '{'))) {
+                    for _ in 0..(dollar_count / 2) {
+                        out.push('$');
+                    }
+                    if dollar_count % 2 == 1 {
+                        chars.next(); // consume '{'
+                        let start = idx + dollar_count + 1;
+                        let name = read_placeholder_name(input, start, path, &mut chars)?;
+                        let val = lookup(name).ok_or_else(|| {
+                            CliError::config(format!(
+                                "missing environment variable '{name}' referenced at '{path}'"
+                            ))
+                        })?;
+                        out.push_str(&val);
+                    }
                 } else {
-                    out.push('$');
+                    for _ in 0..dollar_count {
+                        out.push('$');
+                    }
                 }
             }
             Some((_, '{')) => {
                 chars.next(); // consume '{'
                 let start = idx + 2;
-                let mut end = None;
-                for (i, c) in chars.by_ref() {
-                    if c == '}' {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                let Some(end_idx) = end else {
-                    return Err(CliError::config(format!(
-                        "unclosed '${{' placeholder at '{path}'"
-                    )));
-                };
-                let name = &input[start..end_idx];
-                if !is_valid_env_var_name(name) {
-                    return Err(CliError::config(format!(
-                        "invalid environment variable placeholder '${{{name}}}' at '{path}'"
-                    )));
-                }
+                let name = read_placeholder_name(input, start, path, &mut chars)?;
                 let val = lookup(name).ok_or_else(|| {
                     CliError::config(format!(
                         "missing environment variable '{name}' referenced at '{path}'"
@@ -364,6 +362,33 @@ fn interpolate_str(
     Ok(out)
 }
 
+fn read_placeholder_name<'a>(
+    input: &'a str,
+    start: usize,
+    path: &str,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> Result<&'a str, CliError> {
+    let mut end = None;
+    for (i, c) in chars.by_ref() {
+        if c == '}' {
+            end = Some(i);
+            break;
+        }
+    }
+    let Some(end_idx) = end else {
+        return Err(CliError::config(format!(
+            "unclosed '${{' placeholder at '{path}'"
+        )));
+    };
+    let name = &input[start..end_idx];
+    if !is_valid_env_var_name(name) {
+        return Err(CliError::config(format!(
+            "invalid environment variable placeholder '${{{name}}}' at '{path}'"
+        )));
+    }
+    Ok(name)
+}
+
 fn is_valid_env_var_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -373,12 +398,28 @@ fn is_valid_env_var_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_non_empty(opt: &Option<String>) -> bool {
-    opt.as_deref().is_some_and(|s| !s.trim().is_empty())
-}
-
-fn table_leaf(table: &str) -> &str {
-    table.rsplit_once('.').map(|(_, leaf)| leaf).unwrap_or(table)
+fn split_qualified_table<'a>(
+    raw: &'a str,
+    entry_label: &str,
+) -> Result<(Option<&'a str>, &'a str), CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::config(format!(
+            "pipeline '{entry_label}': tables entries must not be empty"
+        )));
+    }
+    let mut parts = trimmed.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(table), None, None) if !table.trim().is_empty() => Ok((None, table.trim())),
+        (Some(schema), Some(table), None)
+            if !schema.trim().is_empty() && !table.trim().is_empty() =>
+        {
+            Ok((Some(schema.trim()), table.trim()))
+        }
+        _ => Err(CliError::config(format!(
+            "pipeline '{entry_label}': invalid table identifier '{trimmed}'"
+        ))),
+    }
 }
 
 fn is_single_parquet_path(path: &Path) -> bool {
@@ -585,13 +626,11 @@ impl TippetConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let mut seen_sink_paths = HashSet::new();
+
         for raw_table in table_list {
+            let (qualified_schema, table_name) = split_qualified_table(raw_table, entry_label)?;
             let table = raw_table.trim();
-            if table.is_empty() {
-                return Err(CliError::config(format!(
-                    "pipeline '{entry_label}': tables entries must not be empty"
-                )));
-            }
 
             let name = match prefix {
                 Some(p) => format!("{p}.{table}"),
@@ -614,13 +653,22 @@ impl TippetConfig {
 
             let mut sink_settings = entry.sink.settings.clone();
             if let Some(ref base_path) = base_parquet_path {
-                let leaf = table_leaf(table);
-                let expanded_path = base_path.join(leaf);
+                let expanded_path = base_path.join(table_name);
+                if !seen_sink_paths.insert(expanded_path.clone()) {
+                    return Err(CliError::config(format!(
+                        "pipeline '{entry_label}': multiple tables expand to the same parquet path '{}'; split them into separate [[pipelines]] entries",
+                        expanded_path.display()
+                    )));
+                }
                 sink_settings.insert(
                     "path".to_string(),
                     toml::Value::String(expanded_path.to_string_lossy().into_owned()),
                 );
             }
+
+            let schema = qualified_schema
+                .map(str::to_string)
+                .or_else(|| entry.source.schema.clone());
 
             resolved.push(ResolvedPipeline {
                 name,
@@ -629,8 +677,8 @@ impl TippetConfig {
                 source: ResolvedSource {
                     connector_type: source_type.to_string(),
                     connection: entry.source.connection.clone(),
-                    schema: entry.source.schema.clone(),
-                    table: Some(table.to_string()),
+                    schema,
+                    table: Some(table_name.to_string()),
                     query: None,
                     cursor_column: source_cursor,
                     unknown_types: entry.source.unknown_types,
@@ -742,12 +790,18 @@ impl TippetConfig {
             });
         }
 
-        let pipeline_id = pipeline_state
-            .and_then(|s| s.pipeline_id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| pipeline_name.to_string());
+        let pipeline_id = match pipeline_state.and_then(|s| s.pipeline_id.as_deref()) {
+            Some(id) => {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    return Err(CliError::config(format!(
+                        "pipeline '{pipeline_name}': state.pipeline_id must not be empty"
+                    )));
+                }
+                trimmed.to_string()
+            }
+            None => pipeline_name.to_string(),
+        };
 
         let cursor_column = source_cursor_column
             .clone()
@@ -811,12 +865,6 @@ impl TippetConfig {
                 }
             }
         };
-
-        if !is_non_empty(&Some(pipeline_id.clone())) {
-            return Err(CliError::config(format!(
-                "pipeline '{pipeline_name}': state.pipeline_id must not be empty"
-            )));
-        }
 
         Ok(ResolvedStateConfig {
             pipeline_id: Some(pipeline_id),

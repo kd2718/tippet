@@ -256,14 +256,13 @@ impl ParquetSinkInner {
         let stats = match &self.mode {
             StagingMode::SingleFile { staging_file } => {
                 let staging_file = staging_file.clone();
-                let stats = if staging_file.exists() {
-                    let bytes = fs::metadata(&staging_file).map_err(Error::sink)?.len();
-                    ParquetWriteStats {
+                let stats = match fs::metadata(&staging_file) {
+                    Ok(meta) => ParquetWriteStats {
                         files_written: 1,
-                        bytes_written: bytes,
-                    }
-                } else {
-                    ParquetWriteStats::default()
+                        bytes_written: meta.len(),
+                    },
+                    Err(err) if err.kind() == ErrorKind::NotFound => ParquetWriteStats::default(),
+                    Err(err) => return Err(Error::sink(err)),
                 };
                 self.commit_single_file(&staging_file)?;
                 stats
