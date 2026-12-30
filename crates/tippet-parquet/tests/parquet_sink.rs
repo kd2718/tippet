@@ -13,7 +13,7 @@ use tippet_core::{
 };
 use tippet_parquet::{
     Compression, DEFAULT_MAX_FILE_SIZE, DEFAULT_ROW_GROUP_SIZE, ParquetSink, ParquetSinkConfig,
-    WriteMode,
+    ParquetWriteStats, WriteMode,
 };
 
 fn test_schema() -> SchemaRef {
@@ -787,4 +787,102 @@ async fn empty_source_succeeds_in_directory_and_single_file_modes() {
         .expect("empty single-file run should succeed");
     assert_eq!(summary2.rows_transferred, 0);
     assert_eq!(list_sorted_entries(tmp.path()), vec![target_dir]);
+}
+
+#[tokio::test]
+async fn stats_handle_reports_committed_files_and_bytes_across_modes() {
+    let tmp = TempDir::new().expect("temp dir");
+
+    // 1. Single-file mode
+    let target_file = tmp.path().join("single.parquet");
+    let sink = ParquetSink::new(ParquetSinkConfig::new(&target_file)).expect("single sink");
+    let stats = sink.stats_handle();
+    assert_eq!(stats.snapshot(), ParquetWriteStats::default());
+
+    Pipeline::new(
+        Box::new(FakeSource::new(vec![make_batch(
+            &[1, 2, 3],
+            &[Some("a"), Some("b"), Some("c")],
+        )])),
+        Box::new(sink),
+        PipelineConfig::default(),
+    )
+    .run()
+    .await
+    .expect("single-file run should succeed");
+
+    let expected_single_bytes = std::fs::metadata(&target_file).expect("metadata").len();
+    assert_eq!(
+        stats.snapshot(),
+        ParquetWriteStats {
+            files_written: 1,
+            bytes_written: expected_single_bytes,
+        }
+    );
+
+    // 2. Rolled multi-part directory mode
+    let target_dir = tmp.path().join("rolled");
+    let mut cfg = ParquetSinkConfig::new(&target_dir);
+    cfg.max_rows_per_file = Some(2);
+    let sink = ParquetSink::new(cfg).expect("rolled sink");
+    let stats = sink.stats_handle();
+    assert_eq!(stats.snapshot(), ParquetWriteStats::default());
+
+    Pipeline::new(
+        Box::new(FakeSource::new(vec![make_batch(
+            &[1, 2, 3, 4, 5],
+            &[Some("a"), Some("b"), Some("c"), Some("d"), Some("e")],
+        )])),
+        Box::new(sink),
+        PipelineConfig::default(),
+    )
+    .run()
+    .await
+    .expect("rolled run should succeed");
+
+    let files = list_sorted_entries(&target_dir);
+    assert_eq!(files.len(), 3);
+    let expected_dir_bytes: u64 = files
+        .iter()
+        .map(|p| std::fs::metadata(p).expect("part metadata").len())
+        .sum();
+    assert_eq!(
+        stats.snapshot(),
+        ParquetWriteStats {
+            files_written: 3,
+            bytes_written: expected_dir_bytes,
+        }
+    );
+
+    // 3. Empty source
+    let empty_dir = tmp.path().join("empty");
+    let sink = ParquetSink::new(ParquetSinkConfig::new(&empty_dir)).expect("empty sink");
+    let stats = sink.stats_handle();
+    Pipeline::new(
+        Box::new(FakeSource::new(vec![])),
+        Box::new(sink),
+        PipelineConfig::default(),
+    )
+    .run()
+    .await
+    .expect("empty run should succeed");
+    assert_eq!(stats.snapshot(), ParquetWriteStats::default());
+
+    // 4. Failed run (dropped without finish) leaves stats at zero
+    let failed_dir = tmp.path().join("failed");
+    let sink = ParquetSink::new(ParquetSinkConfig::new(&failed_dir)).expect("failed sink");
+    let stats = sink.stats_handle();
+    let err = Pipeline::new(
+        Box::new(FailingSource {
+            good_batches: vec![make_batch(&[1, 2], &[Some("a"), Some("b")])],
+            error_message: "boom",
+        }),
+        Box::new(sink),
+        PipelineConfig::default(),
+    )
+    .run()
+    .await
+    .expect_err("failing source should fail pipeline");
+    assert!(matches!(err, Error::Source(_)));
+    assert_eq!(stats.snapshot(), ParquetWriteStats::default());
 }

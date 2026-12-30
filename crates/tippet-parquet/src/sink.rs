@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow_array::RecordBatch;
@@ -65,6 +66,28 @@ enum StagingMode {
     },
 }
 
+/// Write statistics captured when `ParquetSink::finish()` commits output files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParquetWriteStats {
+    pub files_written: u64,
+    pub bytes_written: u64,
+}
+
+/// Shareable handle for reading `ParquetWriteStats` after a `Pipeline` completes.
+#[derive(Debug, Clone, Default)]
+pub struct ParquetWriteStatsHandle(Arc<Mutex<ParquetWriteStats>>);
+
+impl ParquetWriteStatsHandle {
+    /// Return a snapshot of the committed write statistics.
+    pub fn snapshot(&self) -> ParquetWriteStats {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, stats: ParquetWriteStats) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = stats;
+    }
+}
+
 struct ParquetSinkInner {
     config: ParquetSinkConfig,
     epoch: u64,
@@ -72,10 +95,11 @@ struct ParquetSinkInner {
     writer: Option<ArrowWriter<File>>,
     rows_in_current_file: usize,
     committed: bool,
+    stats: ParquetWriteStatsHandle,
 }
 
 impl ParquetSinkInner {
-    fn new(config: ParquetSinkConfig) -> Result<Self> {
+    fn new(config: ParquetSinkConfig, stats: ParquetWriteStatsHandle) -> Result<Self> {
         config.validate()?;
 
         let epoch = current_unix_epoch();
@@ -104,6 +128,7 @@ impl ParquetSinkInner {
             writer: None,
             rows_in_current_file: 0,
             committed: false,
+            stats,
         })
     }
 
@@ -228,10 +253,20 @@ impl ParquetSinkInner {
 
     fn finish_sync(&mut self) -> Result<()> {
         self.close_current_writer()?;
-        match &self.mode {
+        let stats = match &self.mode {
             StagingMode::SingleFile { staging_file } => {
                 let staging_file = staging_file.clone();
-                self.commit_single_file(&staging_file)
+                let stats = if staging_file.exists() {
+                    let bytes = fs::metadata(&staging_file).map_err(Error::sink)?.len();
+                    ParquetWriteStats {
+                        files_written: 1,
+                        bytes_written: bytes,
+                    }
+                } else {
+                    ParquetWriteStats::default()
+                };
+                self.commit_single_file(&staging_file)?;
+                stats
             }
             StagingMode::Directory {
                 staging_dir,
@@ -240,12 +275,24 @@ impl ParquetSinkInner {
             } => {
                 let staging_dir = staging_dir.clone();
                 let staged_files = staged_files.clone();
-                match self.config.write_mode {
-                    WriteMode::Replace => self.commit_replace_dir(&staging_dir),
-                    WriteMode::Append => self.commit_append_dir(&staging_dir, &staged_files),
+                let mut bytes_written = 0u64;
+                for file in &staged_files {
+                    bytes_written = bytes_written
+                        .saturating_add(fs::metadata(file).map_err(Error::sink)?.len());
                 }
+                let stats = ParquetWriteStats {
+                    files_written: staged_files.len() as u64,
+                    bytes_written,
+                };
+                match self.config.write_mode {
+                    WriteMode::Replace => self.commit_replace_dir(&staging_dir)?,
+                    WriteMode::Append => self.commit_append_dir(&staging_dir, &staged_files)?,
+                }
+                stats
             }
-        }
+        };
+        self.stats.set(stats);
+        Ok(())
     }
 
     fn commit_single_file(&mut self, staging_file: &Path) -> Result<()> {
@@ -368,13 +415,23 @@ impl Drop for ParquetSinkInner {
 /// configurable compression and row-group sizing, and atomic staging.
 pub struct ParquetSink {
     inner: Option<ParquetSinkInner>,
+    stats: ParquetWriteStatsHandle,
 }
 
 impl ParquetSink {
     /// Create a new `ParquetSink` with the given configuration.
     pub fn new(config: ParquetSinkConfig) -> Result<Self> {
-        let inner = ParquetSinkInner::new(config)?;
-        Ok(Self { inner: Some(inner) })
+        let stats = ParquetWriteStatsHandle::default();
+        let inner = ParquetSinkInner::new(config, stats.clone())?;
+        Ok(Self {
+            inner: Some(inner),
+            stats,
+        })
+    }
+
+    /// Return a handle for reading committed file and byte counts after `finish()`.
+    pub fn stats_handle(&self) -> ParquetWriteStatsHandle {
+        self.stats.clone()
     }
 }
 

@@ -56,6 +56,13 @@ impl PostgresConnection {
         PostgresStateStore::new(self.clone(), config).await
     }
 
+    /// Verify that a connection can be checked out from the pool and responds to a simple query.
+    pub async fn check_connection(&self) -> Result<(), PostgresError> {
+        let client = self.get().await?;
+        client.simple_query("SELECT 1").await?;
+        Ok(())
+    }
+
     pub(crate) async fn get(&self) -> Result<Object, PostgresError> {
         Ok(self.pool.get().await?)
     }

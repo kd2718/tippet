@@ -17,6 +17,7 @@ arrow-array = "54"
 arrow-schema = "54"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
 deadpool-postgres = "0.14"
 futures-core = "0.3"
 futures-util = "0.3"
@@ -27,4 +28,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
