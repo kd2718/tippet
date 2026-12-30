@@ -6,18 +6,20 @@ use arrow_array::{
     TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
 use futures_util::StreamExt;
 use serde_json::json;
 use tempfile::TempDir;
 use tippet_core::{
     Cursor, ExtractOptions, FileStateStore, Pipeline, PipelineConfig, Result, Sink, Source,
-    StateConfig, async_trait,
+    StateConfig, StateStore, async_trait,
 };
 use tippet_postgres::{
-    DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, PostgresConnection,
-    PostgresConnectionConfig, PostgresSource, PostgresSourceConfig, UnknownTypePolicy,
+    DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, DEFAULT_STATE_TABLE, PostgresConnection,
+    PostgresConnectionConfig, PostgresSource, PostgresSourceConfig, PostgresStateStore,
+    PostgresStateStoreConfig, UnknownTypePolicy,
 };
+use uuid::Uuid;
 
 fn test_postgres_url() -> Option<String> {
     std::env::var("TIPPET_TEST_POSTGRES_URL")
@@ -433,4 +435,231 @@ async fn live_shared_connection_pool_serves_concurrent_pipelines() {
     let (r1, r2) = tokio::try_join!(p1.run(), p2.run()).unwrap();
     assert!(r1.rows_transferred >= 10);
     assert!(r2.rows_transferred >= 6);
+}
+
+async fn connect_test_client(url: &str) -> tokio_postgres::Client {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+fn quote_ident(ident: &str) -> String {
+    format!(r#""{}""#, ident.replace('"', "\"\""))
+}
+
+async fn drop_test_table(url: &str, table: &str) {
+    let client = connect_test_client(url).await;
+    client
+        .execute(&format!("DROP TABLE IF EXISTS {}", quote_ident(table)), &[])
+        .await
+        .unwrap();
+}
+
+async fn delete_test_state_rows(url: &str, table: &str, prefix: &str) {
+    let client = connect_test_client(url).await;
+    let pattern = format!("{prefix}_%");
+    client
+        .execute(
+            &format!(
+                "DELETE FROM {} WHERE pipeline_id LIKE $1",
+                quote_ident(table)
+            ),
+            &[&pattern],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn live_postgres_state_store_auto_creates_table_upserts_and_isolates_pipelines() {
+    let Some(url) = test_postgres_url() else {
+        return;
+    };
+
+    let table = format!("_tippet_state_test_{}", Uuid::new_v4().simple());
+    let conn = PostgresConnection::new(PostgresConnectionConfig::new(&url)).unwrap();
+
+    // Initialization auto-creates the configured table if absent.
+    let store = conn
+        .state_store(PostgresStateStoreConfig::new(&table))
+        .await
+        .unwrap();
+    assert_eq!(store.config().table, table);
+
+    // Re-initializing against an already-existing table is idempotent.
+    let store2 = PostgresStateStore::new(conn.clone(), PostgresStateStoreConfig::new(&table))
+        .await
+        .unwrap();
+
+    // Unseen pipelines return None.
+    assert_eq!(store.get("orders").await.unwrap(), None);
+    assert_eq!(store.get("events").await.unwrap(), None);
+
+    // Persist cursors with both non-null and null cursor_value and verify accurate round-trip.
+    let orders_v1 = Cursor {
+        pipeline_id: "orders".into(),
+        last_extracted_at: Utc.timestamp_opt(1_700_000_100, 123_456_000).single().unwrap(),
+        cursor_value: Some(json!(100)),
+    };
+    let events_v1 = Cursor {
+        pipeline_id: "events".into(),
+        last_extracted_at: Utc.timestamp_opt(1_700_000_200, 0).single().unwrap(),
+        cursor_value: None,
+    };
+
+    store.set(&orders_v1).await.unwrap();
+    store.set(&events_v1).await.unwrap();
+
+    assert_eq!(store2.get("orders").await.unwrap(), Some(orders_v1));
+    assert_eq!(store2.get("events").await.unwrap(), Some(events_v1.clone()));
+    assert_eq!(store2.get("unseen").await.unwrap(), None);
+
+    // Updating one pipeline atomically upserts its row without affecting other pipelines.
+    let orders_v2 = Cursor {
+        pipeline_id: "orders".into(),
+        last_extracted_at: Utc.timestamp_opt(1_700_000_300, 0).single().unwrap(),
+        cursor_value: Some(json!("2025-01-15T12:30:45.123456Z")),
+    };
+    store.set(&orders_v2).await.unwrap();
+
+    assert_eq!(store.get("orders").await.unwrap(), Some(orders_v2));
+    assert_eq!(store.get("events").await.unwrap(), Some(events_v1));
+
+    drop_test_table(&url, &table).await;
+}
+
+#[tokio::test]
+async fn live_postgres_state_store_concurrent_upserts_and_default_table() {
+    let Some(url) = test_postgres_url() else {
+        return;
+    };
+
+    let conn = PostgresConnection::new(
+        PostgresConnectionConfig::new(&url).with_max_pool_size(8),
+    )
+    .unwrap();
+
+    // Default table name (`_tippet_state`) is auto-created on initialization.
+    let store = Arc::new(
+        conn.state_store(PostgresStateStoreConfig::default())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(store.config().table, DEFAULT_STATE_TABLE);
+
+    let run_prefix = format!("concurrent_{}", Uuid::new_v4().simple());
+    let mut handles = Vec::new();
+    for i in 0..16i64 {
+        let store = Arc::clone(&store);
+        let pipeline_id = format!("{run_prefix}_{i}");
+        handles.push(tokio::spawn(async move {
+            let v1 = Cursor {
+                pipeline_id: pipeline_id.clone(),
+                last_extracted_at: Utc.timestamp_opt(1_700_000_000 + i, 0).single().unwrap(),
+                cursor_value: Some(json!(i)),
+            };
+            store.set(&v1).await.unwrap();
+
+            let v2 = Cursor {
+                pipeline_id,
+                last_extracted_at: Utc.timestamp_opt(1_700_001_000 + i, 0).single().unwrap(),
+                cursor_value: Some(json!(i * 10)),
+            };
+            store.set(&v2).await.unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    for i in 0..16i64 {
+        let pipeline_id = format!("{run_prefix}_{i}");
+        let loaded = store
+            .get(&pipeline_id)
+            .await
+            .unwrap()
+            .expect("concurrently upserted cursor must be persisted");
+        assert_eq!(loaded.pipeline_id, pipeline_id);
+        assert_eq!(
+            loaded.last_extracted_at,
+            Utc.timestamp_opt(1_700_001_000 + i, 0).single().unwrap()
+        );
+        assert_eq!(loaded.cursor_value, Some(json!(i * 10)));
+    }
+
+    delete_test_state_rows(&url, DEFAULT_STATE_TABLE, &run_prefix).await;
+}
+
+#[tokio::test]
+async fn live_pipeline_with_shared_postgres_connection_and_postgres_state_store() {
+    let Some(url) = test_postgres_url() else {
+        return;
+    };
+
+    let table = format!("_tippet_pipeline_state_{}", Uuid::new_v4().simple());
+    let conn = PostgresConnection::new(
+        PostgresConnectionConfig::new(&url).with_max_pool_size(4),
+    )
+    .unwrap();
+    let state_store = Arc::new(
+        conn.state_store(PostgresStateStoreConfig::new(&table))
+            .await
+            .unwrap(),
+    );
+
+    let state_cfg = StateConfig::enabled("pagila-actors-pg-state")
+        .with_cursor_column("actor_id");
+
+    // Run 1: extracts all actors and persists max actor_id in PostgresStateStore.
+    let source1 = conn
+        .source(
+            PostgresSourceConfig::table("actor")
+                .with_schema("public")
+                .with_cursor_column("actor_id"),
+        )
+        .unwrap();
+    let summary1 = Pipeline::new(
+        Box::new(source1),
+        Box::new(CollectingSink::default()),
+        PipelineConfig {
+            batch_size: 4,
+            state: state_cfg.clone(),
+            ..PipelineConfig::default()
+        },
+    )
+    .with_state_store(Arc::clone(&state_store) as Arc<dyn StateStore>)
+    .run()
+    .await
+    .unwrap();
+    assert!(summary1.rows_transferred >= 10);
+    assert!(summary1.cursor.is_some());
+
+    // Run 2: loads persisted cursor from PostgresStateStore and extracts 0 new rows.
+    let source2 = conn
+        .source(
+            PostgresSourceConfig::table("actor")
+                .with_schema("public")
+                .with_cursor_column("actor_id"),
+        )
+        .unwrap();
+    let summary2 = Pipeline::new(
+        Box::new(source2),
+        Box::new(CollectingSink::default()),
+        PipelineConfig {
+            batch_size: 4,
+            state: state_cfg,
+            ..PipelineConfig::default()
+        },
+    )
+    .with_state_store(state_store as Arc<dyn StateStore>)
+    .run()
+    .await
+    .unwrap();
+    assert_eq!(summary2.rows_transferred, 0);
+
+    drop_test_table(&url, &table).await;
 }

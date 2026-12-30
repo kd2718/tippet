@@ -1,9 +1,10 @@
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
 use tokio_postgres::NoTls;
 
-use crate::config::{PostgresConnectionConfig, PostgresSourceConfig};
+use crate::config::{PostgresConnectionConfig, PostgresSourceConfig, PostgresStateStoreConfig};
 use crate::error::PostgresError;
 use crate::source::PostgresSource;
+use crate::state_store::PostgresStateStore;
 
 /// Reusable, cloneable async PostgreSQL connection pool shared across `Pipeline`s.
 #[derive(Debug, Clone)]
@@ -44,6 +45,15 @@ impl PostgresConnection {
     /// Construct a `PostgresSource` bound to this shared `PostgresConnection`.
     pub fn source(&self, config: PostgresSourceConfig) -> Result<PostgresSource, PostgresError> {
         PostgresSource::new(self.clone(), config)
+    }
+
+    /// Construct a `PostgresStateStore` bound to this shared `PostgresConnection`,
+    /// auto-creating the configured state table if it does not exist.
+    pub async fn state_store(
+        &self,
+        config: PostgresStateStoreConfig,
+    ) -> Result<PostgresStateStore, PostgresError> {
+        PostgresStateStore::new(self.clone(), config).await
     }
 
     pub(crate) async fn get(&self) -> Result<Object, PostgresError> {
