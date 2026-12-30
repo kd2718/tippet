@@ -5,8 +5,15 @@ use crate::error::PostgresError;
 /// Default maximum number of connections in a `PostgresConnection` pool.
 pub const DEFAULT_POOL_MAX_SIZE: usize = 16;
 
+/// Default PostgreSQL table name used by `PostgresStateStore`.
+pub const DEFAULT_STATE_TABLE: &str = "_tippet_state";
+
 fn default_pool_max_size() -> usize {
     DEFAULT_POOL_MAX_SIZE
+}
+
+fn default_state_table() -> String {
+    DEFAULT_STATE_TABLE.to_string()
 }
 
 /// Reusable connection and pool settings for PostgreSQL.
@@ -162,6 +169,59 @@ impl PostgresSourceConfig {
         {
             return Err(PostgresError::Config(
                 "cursor_column must not be empty when specified".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for `PostgresStateStore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresStateStoreConfig {
+    /// Optional PostgreSQL schema containing the state table.
+    #[serde(default)]
+    pub schema: Option<String>,
+    /// Table name for storing per-`Pipeline` `Cursor` records (default: `_tippet_state`).
+    #[serde(default = "default_state_table")]
+    pub table: String,
+}
+
+impl Default for PostgresStateStoreConfig {
+    fn default() -> Self {
+        Self {
+            schema: None,
+            table: default_state_table(),
+        }
+    }
+}
+
+impl PostgresStateStoreConfig {
+    /// Construct a state store configuration targeting `table`.
+    pub fn new(table: impl Into<String>) -> Self {
+        Self {
+            schema: None,
+            table: table.into(),
+        }
+    }
+
+    /// Set the PostgreSQL schema containing the state table.
+    pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
+        self.schema = Some(schema.into());
+        self
+    }
+
+    /// Validate state store configuration invariants.
+    pub fn validate(&self) -> Result<(), PostgresError> {
+        if self.table.trim().is_empty() {
+            return Err(PostgresError::Config(
+                "state table name must not be empty".to_string(),
+            ));
+        }
+        if let Some(ref schema) = self.schema
+            && schema.trim().is_empty()
+        {
+            return Err(PostgresError::Config(
+                "state schema name must not be empty when specified".to_string(),
             ));
         }
         Ok(())
