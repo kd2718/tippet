@@ -61,6 +61,55 @@ impl ExtractionMetadataConfig {
             ..Self::default()
         }
     }
+
+    /// Validate static Extraction Metadata configuration rules (non-empty tag keys and
+    /// no collisions with enabled standard metadata columns).
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for key in self.tags.keys() {
+            if key.is_empty() {
+                return Err(Error::config(
+                    "extraction metadata tag key must not be empty",
+                ));
+            }
+            if (self.include_extracted_at && key == EXTRACTED_AT_COLUMN)
+                || (self.include_run_id && key == RUN_ID_COLUMN)
+            {
+                return Err(Error::config(format!(
+                    "extraction metadata tag '{key}' collides with standard metadata column"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that none of the configured Extraction Metadata columns collide with
+    /// columns already present in `source_schema`.
+    pub fn check_schema(&self, source_schema: &Schema) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.include_extracted_at && source_schema.index_of(EXTRACTED_AT_COLUMN).is_ok() {
+            return Err(Error::SchemaCollision {
+                column: EXTRACTED_AT_COLUMN.to_string(),
+            });
+        }
+        if self.include_run_id && source_schema.index_of(RUN_ID_COLUMN).is_ok() {
+            return Err(Error::SchemaCollision {
+                column: RUN_ID_COLUMN.to_string(),
+            });
+        }
+        for key in self.tags.keys() {
+            if source_schema.index_of(key).is_ok() {
+                return Err(Error::SchemaCollision {
+                    column: key.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Per-run batch decorator that stamps configured Extraction Metadata columns
@@ -79,6 +128,7 @@ impl MetadataDecorator {
         if !config.enabled {
             return Ok(None);
         }
+        config.validate()?;
 
         let mut metadata_fields = Vec::new();
         let extracted_at_micros = if config.include_extracted_at {
@@ -99,22 +149,8 @@ impl MetadataDecorator {
             None
         };
 
-        let standard_count = metadata_fields.len();
         let mut tags = Vec::with_capacity(config.tags.len());
         for (key, value) in &config.tags {
-            if key.is_empty() {
-                return Err(Error::config(
-                    "extraction metadata tag key must not be empty",
-                ));
-            }
-            if metadata_fields[..standard_count]
-                .iter()
-                .any(|f| f.name() == key)
-            {
-                return Err(Error::config(format!(
-                    "extraction metadata tag '{key}' collides with standard metadata column"
-                )));
-            }
             metadata_fields.push(Arc::new(Field::new(key, DataType::Utf8, false)));
             tags.push((key.clone(), value.clone()));
         }

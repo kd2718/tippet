@@ -104,6 +104,20 @@ pub struct PipelineStateConfig {
     pub cursor_column: Option<String>,
 }
 
+/// Per-**Pipeline** `[pipelines.extraction_metadata]` overrides.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineExtractionMetadataConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub include_extracted_at: Option<bool>,
+    #[serde(default)]
+    pub include_run_id: Option<bool>,
+    #[serde(default)]
+    pub tags: Option<BTreeMap<String, String>>,
+}
+
 /// A `[[pipelines]]` entry representing either a single 1:1 **Pipeline** or a
 /// `tables = [...]` multi-table shorthand.
 #[derive(Debug, Clone, Deserialize)]
@@ -122,7 +136,7 @@ pub struct PipelineEntryConfig {
     #[serde(default)]
     pub state: Option<PipelineStateConfig>,
     #[serde(default)]
-    pub extraction_metadata: Option<ExtractionMetadataConfig>,
+    pub extraction_metadata: Option<PipelineExtractionMetadataConfig>,
 }
 
 /// Source block inside a `[[pipelines]]` entry.
@@ -316,37 +330,19 @@ fn interpolate_str(
             continue;
         }
 
-        match chars.peek().copied() {
-            Some((_, '$')) => {
-                let mut dollar_count = 1usize;
-                while let Some((_, '$')) = chars.peek().copied() {
-                    chars.next();
-                    dollar_count += 1;
-                }
-                if matches!(chars.peek(), Some((_, '{'))) {
-                    for _ in 0..(dollar_count / 2) {
-                        out.push('$');
-                    }
-                    if dollar_count % 2 == 1 {
-                        chars.next(); // consume '{'
-                        let start = idx + dollar_count + 1;
-                        let name = read_placeholder_name(input, start, path, &mut chars)?;
-                        let val = lookup(name).ok_or_else(|| {
-                            CliError::config(format!(
-                                "missing environment variable '{name}' referenced at '{path}'"
-                            ))
-                        })?;
-                        out.push_str(&val);
-                    }
-                } else {
-                    for _ in 0..dollar_count {
-                        out.push('$');
-                    }
-                }
+        let mut dollar_count = 1usize;
+        while let Some((_, '$')) = chars.peek().copied() {
+            chars.next();
+            dollar_count += 1;
+        }
+
+        if matches!(chars.peek(), Some((_, '{'))) {
+            for _ in 0..(dollar_count / 2) {
+                out.push('$');
             }
-            Some((_, '{')) => {
+            if dollar_count % 2 == 1 {
                 chars.next(); // consume '{'
-                let start = idx + 2;
+                let start = idx + dollar_count + 1;
                 let name = read_placeholder_name(input, start, path, &mut chars)?;
                 let val = lookup(name).ok_or_else(|| {
                     CliError::config(format!(
@@ -355,7 +351,10 @@ fn interpolate_str(
                 })?;
                 out.push_str(&val);
             }
-            _ => out.push('$'),
+        } else {
+            for _ in 0..dollar_count {
+                out.push('$');
+            }
         }
     }
 
@@ -428,6 +427,14 @@ fn is_single_parquet_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
 }
 
+struct EntryContext<'a> {
+    label: &'a str,
+    source_type: &'a str,
+    batch_size: usize,
+    buffer_size: usize,
+    extraction_metadata: &'a ExtractionMetadataConfig,
+}
+
 impl TippetConfig {
     /// Validate and expand all `[[pipelines]]` entries into independent 1:1 `ResolvedPipeline`s.
     pub fn expand(&self) -> Result<Vec<ResolvedPipeline>, CliError> {
@@ -470,27 +477,24 @@ impl TippetConfig {
             }
 
             let source_type = self.resolve_source_type(entry, &entry_label)?;
-            self.validate_optional_connection(&entry.sink.connection, &entry_label, "sink")?;
+            self.validate_sink_connection(&entry.sink, &entry_label)?;
 
-            let extraction_metadata = entry
-                .extraction_metadata
-                .clone()
-                .unwrap_or_else(|| self.extraction_metadata.clone());
+            let extraction_metadata =
+                self.resolve_extraction_metadata(entry.extraction_metadata.as_ref());
 
             let tables = self.resolve_tables_field(entry, &entry_label)?;
             match tables {
                 Some(table_list) => {
-                    self.expand_multi_table(
-                        entry,
-                        &entry_label,
-                        &source_type,
-                        table_list,
+                    let ctx = EntryContext {
+                        label: &entry_label,
+                        source_type: &source_type,
                         batch_size,
                         buffer_size,
-                        &extraction_metadata,
-                        &mut seen_names,
-                        &mut resolved,
-                    )?;
+                        extraction_metadata: &extraction_metadata,
+                    };
+                    let expanded =
+                        self.expand_multi_table(entry, &ctx, table_list, &mut seen_names)?;
+                    resolved.extend(expanded);
                 }
                 None => {
                     let name = entry
@@ -559,19 +563,14 @@ impl TippetConfig {
         Ok(resolved)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn expand_multi_table(
         &self,
         entry: &PipelineEntryConfig,
-        entry_label: &str,
-        source_type: &str,
+        ctx: &EntryContext<'_>,
         table_list: &[String],
-        batch_size: usize,
-        buffer_size: usize,
-        extraction_metadata: &ExtractionMetadataConfig,
         seen_names: &mut HashSet<String>,
-        resolved: &mut Vec<ResolvedPipeline>,
-    ) -> Result<(), CliError> {
+    ) -> Result<Vec<ResolvedPipeline>, CliError> {
+        let entry_label = ctx.label;
         if table_list.is_empty() {
             return Err(CliError::config(format!(
                 "pipeline '{entry_label}': tables list must not be empty"
@@ -627,6 +626,7 @@ impl TippetConfig {
             .filter(|s| !s.is_empty());
 
         let mut seen_sink_paths = HashSet::new();
+        let mut expanded = Vec::with_capacity(table_list.len());
 
         for raw_table in table_list {
             let (qualified_schema, table_name) = split_qualified_table(raw_table, entry_label)?;
@@ -670,12 +670,12 @@ impl TippetConfig {
                 .map(str::to_string)
                 .or_else(|| entry.source.schema.clone());
 
-            resolved.push(ResolvedPipeline {
+            expanded.push(ResolvedPipeline {
                 name,
-                batch_size,
-                buffer_size,
+                batch_size: ctx.batch_size,
+                buffer_size: ctx.buffer_size,
                 source: ResolvedSource {
-                    connector_type: source_type.to_string(),
+                    connector_type: ctx.source_type.to_string(),
                     connection: entry.source.connection.clone(),
                     schema,
                     table: Some(table_name.to_string()),
@@ -690,11 +690,11 @@ impl TippetConfig {
                     settings: sink_settings,
                 },
                 state,
-                extraction_metadata: extraction_metadata.clone(),
+                extraction_metadata: ctx.extraction_metadata.clone(),
             });
         }
 
-        Ok(())
+        Ok(expanded)
     }
 
     fn resolve_tables_field<'a>(
@@ -743,18 +743,47 @@ impl TippetConfig {
         }
     }
 
-    fn validate_optional_connection(
+    fn resolve_extraction_metadata(
         &self,
-        connection: &Option<String>,
+        override_cfg: Option<&PipelineExtractionMetadataConfig>,
+    ) -> ExtractionMetadataConfig {
+        let mut resolved = self.extraction_metadata.clone();
+        if let Some(ov) = override_cfg {
+            if let Some(enabled) = ov.enabled {
+                resolved.enabled = enabled;
+            }
+            if let Some(include_extracted_at) = ov.include_extracted_at {
+                resolved.include_extracted_at = include_extracted_at;
+            }
+            if let Some(include_run_id) = ov.include_run_id {
+                resolved.include_run_id = include_run_id;
+            }
+            if let Some(ref tags) = ov.tags {
+                for (k, v) in tags {
+                    resolved.tags.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        resolved
+    }
+
+    fn validate_sink_connection(
+        &self,
+        sink: &SinkEntryConfig,
         entry_label: &str,
-        role: &str,
     ) -> Result<(), CliError> {
-        if let Some(conn_name) = connection
-            && !self.connections.contains_key(conn_name)
-        {
-            return Err(CliError::config(format!(
-                "pipeline '{entry_label}': unknown {role} connection '{conn_name}'"
-            )));
+        if let Some(ref conn_name) = sink.connection {
+            let conn = self.connections.get(conn_name).ok_or_else(|| {
+                CliError::config(format!(
+                    "pipeline '{entry_label}': unknown sink connection '{conn_name}'"
+                ))
+            })?;
+            if conn.connector_type != sink.connector_type {
+                return Err(CliError::config(format!(
+                    "pipeline '{entry_label}': sink.type '{}' does not match connection '{conn_name}' type '{}'",
+                    sink.connector_type, conn.connector_type
+                )));
+            }
         }
         Ok(())
     }
@@ -774,13 +803,20 @@ impl TippetConfig {
             )));
         }
 
-        let enabled = pipeline_state
+        let explicit_enabled = pipeline_state
             .and_then(|s| s.enabled)
-            .or(self.state.enabled)
-            .unwrap_or(false);
+            .or(self.state.enabled);
         let backend_kind = pipeline_state
             .and_then(|s| s.backend)
             .or(self.state.backend);
+
+        let enabled = match explicit_enabled {
+            Some(v) => v,
+            None => matches!(
+                backend_kind,
+                Some(StateBackendKind::File | StateBackendKind::Postgres)
+            ),
+        };
 
         if !enabled || backend_kind == Some(StateBackendKind::None) {
             return Ok(ResolvedStateConfig {

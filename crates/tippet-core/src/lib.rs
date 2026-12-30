@@ -11,7 +11,7 @@ pub use arrow_array::RecordBatch;
 pub use arrow_schema::SchemaRef;
 pub use async_trait::async_trait;
 
-pub use cursor::Cursor;
+pub use cursor::{Cursor, validate_cursor_column};
 pub use error::{Error, Result};
 pub use metadata::{EXTRACTED_AT_COLUMN, ExtractionMetadataConfig, RUN_ID_COLUMN};
 pub use pipeline::{DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, Pipeline, PipelineConfig, RunSummary};

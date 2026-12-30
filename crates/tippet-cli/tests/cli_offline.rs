@@ -526,7 +526,11 @@ struct FakeTableSource {
 impl Source for FakeTableSource {
     async fn schema(&self) -> tippet_core::Result<SchemaRef> {
         self.schema_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(fake_schema())
+        Ok(self
+            .batches
+            .first()
+            .map(|b| b.schema())
+            .unwrap_or_else(fake_schema))
     }
 
     async fn extract(&self, _options: ExtractOptions) -> tippet_core::Result<RecordBatchStream> {
@@ -1025,7 +1029,7 @@ path = "/tmp/out"
         .args(["run", typo_cfg.to_str().unwrap(), "--dry-run"])
         .output()
         .expect("run typo config");
-    assert_eq!(typo_out.status.code(), Some(1));
+    assert_eq!(typo_out.status.code(), Some(2));
     let typo_combined = format!(
         "{}{}",
         String::from_utf8_lossy(&typo_out.stdout),
@@ -1064,4 +1068,204 @@ path = "{}"
         .output()
         .expect("run unreachable postgres");
     assert_eq!(unreachable.status.code(), Some(1));
+}
+
+#[test]
+fn state_backend_implies_enabled_unless_explicitly_disabled_and_extraction_metadata_overrides_merge() {
+    let raw = r#"
+[state]
+backend = "file"
+path = "/tmp/state.json"
+
+[extraction_metadata]
+enabled = true
+include_extracted_at = true
+include_run_id = false
+tags = { env = "prod", team = "data" }
+
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@localhost:5432/db"
+
+[[pipelines]]
+name = "a"
+[pipelines.source]
+connection = "pg"
+table = "actor"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/out/a"
+[pipelines.extraction_metadata]
+tags = { env = "staging" }
+
+[[pipelines]]
+name = "b"
+[pipelines.source]
+connection = "pg"
+table = "film"
+[pipelines.sink]
+type = "parquet"
+path = "/tmp/out/b"
+[pipelines.state]
+enabled = false
+[pipelines.extraction_metadata]
+enabled = false
+"#;
+
+    let cfg = load_config_from_str(raw, &lookup_from(&[])).expect("parse");
+    let expanded = cfg.expand().expect("expand");
+    assert_eq!(expanded.len(), 2);
+
+    // Pipeline "a" inherits enabled=true from explicit backend="file" and merges metadata overrides
+    assert!(expanded[0].state.is_active());
+    assert_eq!(
+        expanded[0].state.backend,
+        ResolvedStateBackend::File {
+            path: PathBuf::from("/tmp/state.json")
+        }
+    );
+    assert!(expanded[0].extraction_metadata.enabled);
+    assert!(expanded[0].extraction_metadata.include_extracted_at);
+    assert!(!expanded[0].extraction_metadata.include_run_id);
+    assert_eq!(
+        expanded[0].extraction_metadata.tags.get("env").map(String::as_str),
+        Some("staging")
+    );
+    assert_eq!(
+        expanded[0].extraction_metadata.tags.get("team").map(String::as_str),
+        Some("data")
+    );
+
+    // Pipeline "b" explicitly disables both state and extraction_metadata
+    assert!(!expanded[1].state.is_active());
+    assert!(!expanded[1].extraction_metadata.enabled);
+}
+
+#[test]
+fn rejects_sink_connection_type_mismatch() {
+    let raw = r#"
+[connections.pg]
+type = "postgres"
+url = "postgres://u:p@localhost:5432/db"
+
+[[pipelines]]
+name = "a"
+[pipelines.source]
+connection = "pg"
+table = "actor"
+[pipelines.sink]
+type = "parquet"
+connection = "pg"
+path = "/tmp/out"
+"#;
+    let cfg = load_config_from_str(raw, &lookup_from(&[])).expect("parse");
+    let err = cfg.expand().expect_err("must reject mismatched sink connection");
+    assert!(err.to_string().contains("does not match connection 'pg'"));
+}
+
+#[tokio::test]
+async fn static_config_error_in_later_pipeline_fails_upfront_before_running_earlier_pipeline() {
+    let tmp = TempDir::new().expect("temp dir");
+    let out1 = tmp.path().join("p1");
+    let out2 = tmp.path().join("p2");
+
+    let raw = format!(
+        r#"
+[[pipelines]]
+name = "good"
+[pipelines.source]
+type = "fake"
+table = "good"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+
+[[pipelines]]
+name = "bad_sink_cfg"
+[pipelines.source]
+type = "fake"
+table = "good"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+compression = "not_a_codec"
+"#,
+        out1.display(),
+        out2.display()
+    );
+
+    let cfg = load_config_from_str(&raw, &lookup_from(&[])).expect("parse");
+    let mut tables = HashMap::new();
+    tables.insert("good".into(), vec![fake_batch(&[1], &["a"])]);
+    let factory = FakeSourceFactory::new(tables);
+    let extract_calls = Arc::clone(&factory.extract_calls);
+    let mut reg = ConnectorRegistry::with_builtins();
+    reg.register(Arc::new(factory));
+
+    let err = execute_run(&cfg, &reg, &RunOptions::default())
+        .await
+        .expect_err("static sink config error must fail upfront");
+    assert!(
+        matches!(err, tippet_cli::error::CliError::Config(_)),
+        "expected CliError::Config (exit code 2), got: {err:?}"
+    );
+    assert_eq!(
+        extract_calls.load(Ordering::SeqCst),
+        0,
+        "earlier pipeline must not execute when a later pipeline has a static config error"
+    );
+    assert!(!out1.exists());
+}
+
+#[tokio::test]
+async fn dry_run_rejects_unsupported_cursor_column_data_type() {
+    let tmp = TempDir::new().expect("temp dir");
+    let raw = format!(
+        r#"
+[state]
+backend = "file"
+path = "{}"
+
+[[pipelines]]
+name = "bool_cursor"
+[pipelines.source]
+type = "fake"
+table = "flags"
+cursor_column = "flag"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+"#,
+        tmp.path().join("state.json").display(),
+        tmp.path().join("out").display()
+    );
+
+    let cfg = load_config_from_str(&raw, &lookup_from(&[])).expect("parse");
+    let schema = Arc::new(Schema::new(vec![Field::new("flag", DataType::Boolean, false)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(arrow_array::BooleanArray::from(vec![true]))],
+    )
+    .unwrap();
+    let mut tables = HashMap::new();
+    tables.insert("flags".into(), vec![batch]);
+    let mut reg = ConnectorRegistry::with_builtins();
+    reg.register(Arc::new(FakeSourceFactory::new(tables)));
+
+    let report = execute_run(
+        &cfg,
+        &reg,
+        &RunOptions {
+            dry_run: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("dry run returns report");
+    assert!(report.any_failed());
+    let err = report.outcomes[0].error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("unsupported data type"),
+        "expected unsupported data type error, got: {err}"
+    );
 }
