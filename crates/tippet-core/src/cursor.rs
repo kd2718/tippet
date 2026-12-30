@@ -366,6 +366,28 @@ fn max_timestamp_raw(array: &dyn Array, unit: TimeUnit) -> Option<i64> {
     }
 }
 
+/// Validate that `column` exists in `schema` and has an Arrow `DataType` supported
+/// for incremental **Cursor** tracking.
+pub fn validate_cursor_column(column: &str, schema: &Schema) -> Result<()> {
+    let _ = resolve_cursor_column(column, schema)?;
+    Ok(())
+}
+
+fn resolve_cursor_column(column: &str, schema: &Schema) -> Result<(DataType, CursorType)> {
+    let idx = schema.index_of(column).map_err(|_| {
+        Error::config(format!(
+            "cursor_column '{column}' not found in source schema"
+        ))
+    })?;
+    let data_type = schema.field(idx).data_type().clone();
+    let cursor_type = CursorType::from_data_type(&data_type).ok_or_else(|| {
+        Error::config(format!(
+            "cursor_column '{column}' has unsupported data type {data_type}"
+        ))
+    })?;
+    Ok((data_type, cursor_type))
+}
+
 /// Tracks the maximum value observed for a configured `cursor_column` across
 /// batches in a single `Pipeline` run, without regressing any prior `Cursor`.
 pub(crate) struct CursorTracker {
@@ -378,17 +400,7 @@ pub(crate) struct CursorTracker {
 
 impl CursorTracker {
     pub(crate) fn new(column: String, schema: &Schema) -> Result<Self> {
-        let idx = schema.index_of(&column).map_err(|_| {
-            Error::config(format!(
-                "cursor_column '{column}' not found in source schema"
-            ))
-        })?;
-        let data_type = schema.field(idx).data_type().clone();
-        let cursor_type = CursorType::from_data_type(&data_type).ok_or_else(|| {
-            Error::config(format!(
-                "cursor_column '{column}' has unsupported data type {data_type}"
-            ))
-        })?;
+        let (data_type, cursor_type) = resolve_cursor_column(&column, schema)?;
 
         Ok(Self {
             column,

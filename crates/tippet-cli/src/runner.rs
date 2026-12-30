@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -7,15 +6,12 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
 use tippet_core::{
-    Cursor, EXTRACTED_AT_COLUMN, ExtractionMetadataConfig, FileStateStore, Pipeline,
-    PipelineConfig, RUN_ID_COLUMN, SchemaRef, StateStore,
+    Cursor, FileStateStore, Pipeline, PipelineConfig, StateStore, validate_cursor_column,
 };
 
-use crate::config::{
-    ResolvedPipeline, ResolvedStateBackend, TippetConfig, filter_pipelines,
-};
+use crate::config::{ResolvedPipeline, ResolvedStateBackend, TippetConfig, filter_pipelines};
 use crate::error::CliError;
-use crate::registry::ConnectorRegistry;
+use crate::registry::{ConnectionHandle, ConnectorRegistry};
 
 /// Runtime flags controlling a `tippet run` execution.
 #[derive(Debug, Clone, Default)]
@@ -64,6 +60,7 @@ pub async fn execute_run(
     let all_pipelines = config.expand()?;
     let pipelines = filter_pipelines(all_pipelines, &options.only)?;
     let connections = build_needed_connections(config, registry, &pipelines)?;
+    validate_pipelines(registry, &connections, &pipelines)?;
 
     if options.dry_run {
         return execute_dry_run(config, registry, &connections, pipelines, options, run_start)
@@ -71,17 +68,19 @@ pub async fn execute_run(
     }
 
     let state_stores = build_state_stores(config, registry, &connections, &pipelines).await?;
+
     let (outcomes, aborted) = run_bounded(
         pipelines,
         config.concurrency,
         options.fail_fast,
         |pipeline| {
             let name = pipeline.name.clone();
-            match build_pipeline_handles(registry, &connections, &state_stores, pipeline) {
-                Ok(prepared) => SpawnStep::Ready(Box::pin(run_single_pipeline(prepared))),
-                Err(err_msg) => {
-                    tracing::error!(pipeline = %name, error = %err_msg, "pipeline setup failed");
-                    SpawnStep::Failed(failed_outcome(name, Duration::ZERO, err_msg))
+            match build_prepared_pipeline(registry, &connections, &state_stores, pipeline) {
+                Ok(prepared) => Box::pin(run_single_pipeline(prepared)),
+                Err(err) => {
+                    let msg = err.to_string();
+                    tracing::error!(pipeline = %name, error = %msg, "pipeline setup failed");
+                    Box::pin(std::future::ready(failed_outcome(name, Duration::ZERO, msg)))
                 }
             }
         },
@@ -117,37 +116,79 @@ struct PreparedPipeline {
     state_store: Option<Arc<dyn StateStore>>,
 }
 
-fn build_pipeline_handles(
+/// Validate all static connector, sink, source, and Extraction Metadata configuration
+/// upfront before any state store is initialized or any **Pipeline** runs.
+fn validate_pipelines(
     registry: &ConnectorRegistry,
-    connections: &HashMap<String, Arc<dyn Any + Send + Sync>>,
-    state_stores: &HashMap<ResolvedStateBackend, Arc<dyn StateStore>>,
-    pipeline: ResolvedPipeline,
-) -> Result<PreparedPipeline, String> {
-    let name = pipeline.name;
-    let source_factory = registry
-        .get(&pipeline.source.connector_type)
-        .map_err(|e| e.to_string())?;
-    let sink_factory = registry
-        .get(&pipeline.sink.connector_type)
-        .map_err(|e| e.to_string())?;
+    connections: &HashMap<String, ConnectionHandle>,
+    pipelines: &[ResolvedPipeline],
+) -> Result<(), CliError> {
+    for pipeline in pipelines {
+        let name = &pipeline.name;
+        pipeline
+            .extraction_metadata
+            .validate()
+            .map_err(|err| map_pipeline_error(name, CliError::config(err.to_string())))?;
+        let sink_factory = registry.get(&pipeline.sink.connector_type)?;
+        sink_factory
+            .validate_sink(&pipeline.sink)
+            .map_err(|err| map_pipeline_error(name, err))?;
+        let (source_factory, source_conn) = source_factory_and_conn(registry, connections, pipeline)?;
+        source_factory
+            .validate_source(source_conn, &pipeline.source)
+            .map_err(|err| map_pipeline_error(name, err))?;
+    }
+    Ok(())
+}
 
-    let source_conn = pipeline
+fn source_factory_and_conn<'a>(
+    registry: &ConnectorRegistry,
+    connections: &'a HashMap<String, ConnectionHandle>,
+    pipeline: &ResolvedPipeline,
+) -> Result<(Arc<dyn crate::registry::ConnectorFactory>, Option<&'a ConnectionHandle>), CliError> {
+    let factory = registry.get(&pipeline.source.connector_type)?;
+    let conn = pipeline
         .source
         .connection
         .as_deref()
         .and_then(|c| connections.get(c));
+    Ok((factory, conn))
+}
+
+fn build_source_for_pipeline(
+    registry: &ConnectorRegistry,
+    connections: &HashMap<String, ConnectionHandle>,
+    pipeline: &ResolvedPipeline,
+) -> Result<Box<dyn tippet_core::Source>, CliError> {
+    let (factory, conn) = source_factory_and_conn(registry, connections, pipeline)?;
+    factory.build_source(conn, &pipeline.source)
+}
+
+fn map_pipeline_error(name: &str, err: CliError) -> CliError {
+    match err {
+        CliError::Config(msg) => CliError::Config(format!("pipeline '{name}': {msg}")),
+        CliError::Runtime(msg) => CliError::Runtime(format!("pipeline '{name}': {msg}")),
+    }
+}
+
+fn build_prepared_pipeline(
+    registry: &ConnectorRegistry,
+    connections: &HashMap<String, ConnectionHandle>,
+    state_stores: &HashMap<ResolvedStateBackend, Arc<dyn StateStore>>,
+    pipeline: ResolvedPipeline,
+) -> Result<PreparedPipeline, CliError> {
+    let name = pipeline.name.clone();
+    let source = build_source_for_pipeline(registry, connections, &pipeline)
+        .map_err(|err| map_pipeline_error(&name, err))?;
+    let sink_factory = registry.get(&pipeline.sink.connector_type)?;
     let sink_conn = pipeline
         .sink
         .connection
         .as_deref()
         .and_then(|c| connections.get(c));
-
-    let source = source_factory
-        .build_source(source_conn, &pipeline.source)
-        .map_err(|e| e.to_string())?;
     let built_sink = sink_factory
         .build_sink(sink_conn, &pipeline.sink)
-        .map_err(|e| e.to_string())?;
+        .map_err(|err| map_pipeline_error(&name, err))?;
 
     let state_store = if pipeline.state.is_active() {
         state_stores.get(&pipeline.state.backend).cloned()
@@ -238,25 +279,31 @@ async fn run_single_pipeline(prepared: PreparedPipeline) -> PipelineOutcome {
 async fn execute_dry_run(
     config: &TippetConfig,
     registry: &ConnectorRegistry,
-    connections: &HashMap<String, Arc<dyn Any + Send + Sync>>,
+    connections: &HashMap<String, ConnectionHandle>,
     pipelines: Vec<ResolvedPipeline>,
     options: &RunOptions,
     run_start: Instant,
 ) -> Result<RunReport, CliError> {
-    // Validate postgres state store connections without mutating state or creating tables.
+    // Validate referenced state-store and sink connections without mutating state or writing files.
+    // (Source connections are exercised directly via `source.schema().await` below.)
     let mut checked_conns = HashSet::new();
     for pipeline in &pipelines {
-        if let ResolvedStateBackend::Postgres { ref connection, .. } = pipeline.state.backend
-            && checked_conns.insert(connection.clone())
-        {
-            let conn_cfg = config.connections.get(connection).ok_or_else(|| {
-                CliError::config(format!("unknown state connection '{connection}'"))
-            })?;
-            let factory = registry.get(&conn_cfg.connector_type)?;
-            let conn = connections.get(connection).ok_or_else(|| {
-                CliError::config(format!("unknown state connection '{connection}'"))
-            })?;
-            factory.check_connection(conn).await?;
+        let state_conn = match &pipeline.state.backend {
+            ResolvedStateBackend::Postgres { connection, .. } => Some(connection.as_str()),
+            _ => None,
+        };
+        let sink_conn = pipeline.sink.connection.as_deref();
+        for connection in [state_conn, sink_conn].into_iter().flatten() {
+            if checked_conns.insert(connection.to_string()) {
+                let conn_cfg = config.connections.get(connection).ok_or_else(|| {
+                    CliError::config(format!("unknown connection '{connection}'"))
+                })?;
+                let factory = registry.get(&conn_cfg.connector_type)?;
+                let conn = connections.get(connection).ok_or_else(|| {
+                    CliError::config(format!("unknown connection '{connection}'"))
+                })?;
+                factory.check_connection(conn).await?;
+            }
         }
     }
 
@@ -266,43 +313,30 @@ async fn execute_dry_run(
         options.fail_fast,
         |pipeline| {
             let name = pipeline.name.clone();
-            let validation = (|| -> Result<Box<dyn tippet_core::Source>, CliError> {
-                let sink_factory = registry.get(&pipeline.sink.connector_type)?;
-                sink_factory.validate_sink(&pipeline.sink)?;
-                validate_extraction_metadata_config(&pipeline.extraction_metadata)?;
-                let source_factory = registry.get(&pipeline.source.connector_type)?;
-                let source_conn = pipeline
-                    .source
-                    .connection
-                    .as_deref()
-                    .and_then(|c| connections.get(c));
-                source_factory.build_source(source_conn, &pipeline.source)
-            })();
-
-            let source = match validation {
+            let source_result = build_source_for_pipeline(registry, connections, &pipeline);
+            let source = match source_result {
                 Ok(s) => s,
                 Err(err) => {
                     let msg = err.to_string();
                     tracing::error!(pipeline = %name, dry_run = true, error = %msg, "pipeline validation failed");
-                    return SpawnStep::Failed(failed_outcome(name, Duration::ZERO, msg));
+                    return Box::pin(std::future::ready(failed_outcome(name, Duration::ZERO, msg)));
                 }
             };
-
             let meta = pipeline.extraction_metadata;
             let cursor_col = pipeline.state.cursor_column;
-            SpawnStep::Ready(Box::pin(async move {
+            Box::pin(async move {
                 let start = Instant::now();
                 match source.schema().await {
                     Ok(schema) => {
                         if let Some(ref col) = cursor_col
-                            && schema.index_of(col).is_err()
+                            && let Err(err) = validate_cursor_column(col, schema.as_ref())
                         {
-                            let msg = format!("cursor_column '{col}' not found in source schema");
+                            let msg = err.to_string();
                             let elapsed = start.elapsed();
                             tracing::error!(pipeline = %name, dry_run = true, error = %msg, "pipeline validation failed");
                             return failed_outcome(name, elapsed, msg);
                         }
-                        if let Err(err) = check_metadata_schema_collisions(&meta, &schema) {
+                        if let Err(err) = meta.check_schema(schema.as_ref()) {
                             let msg = err.to_string();
                             let elapsed = start.elapsed();
                             tracing::error!(pipeline = %name, dry_run = true, error = %msg, "pipeline validation failed");
@@ -337,7 +371,7 @@ async fn execute_dry_run(
                         failed_outcome(name, elapsed, msg)
                     }
                 }
-            }))
+            })
         },
     )
     .await;
@@ -359,9 +393,15 @@ async fn execute_dry_run(
 
 type PipelineFuture = Pin<Box<dyn Future<Output = PipelineOutcome> + Send>>;
 
-enum SpawnStep {
-    Ready(PipelineFuture),
-    Failed(PipelineOutcome),
+fn record_joined_outcome(
+    joined: Result<PipelineOutcome, tokio::task::JoinError>,
+    outcomes: &mut Vec<PipelineOutcome>,
+    fail_fast: bool,
+) -> bool {
+    let outcome = unwrap_join(joined);
+    let failed = !outcome.succeeded;
+    outcomes.push(outcome);
+    failed && fail_fast
 }
 
 async fn run_bounded<F>(
@@ -371,7 +411,7 @@ async fn run_bounded<F>(
     mut spawn_one: F,
 ) -> (Vec<PipelineOutcome>, bool)
 where
-    F: FnMut(ResolvedPipeline) -> SpawnStep,
+    F: FnMut(ResolvedPipeline) -> PipelineFuture,
 {
     let mut join_set = JoinSet::new();
     let mut outcomes = Vec::with_capacity(pipelines.len());
@@ -379,42 +419,24 @@ where
 
     for pipeline in pipelines {
         while join_set.len() >= concurrency {
-            if let Some(joined) = join_set.join_next().await {
-                let outcome = unwrap_join(joined);
-                let failed = !outcome.succeeded;
-                outcomes.push(outcome);
-                if failed && fail_fast {
-                    aborted = true;
-                    join_set.abort_all();
-                    break;
-                }
+            if let Some(joined) = join_set.join_next().await
+                && record_joined_outcome(joined, &mut outcomes, fail_fast)
+            {
+                aborted = true;
+                join_set.abort_all();
+                break;
             }
         }
         if aborted {
             break;
         }
 
-        match spawn_one(pipeline) {
-            SpawnStep::Ready(fut) => {
-                join_set.spawn(fut);
-            }
-            SpawnStep::Failed(outcome) => {
-                outcomes.push(outcome);
-                if fail_fast {
-                    aborted = true;
-                    join_set.abort_all();
-                    break;
-                }
-            }
-        }
+        join_set.spawn(spawn_one(pipeline));
     }
 
     if !aborted {
         while let Some(joined) = join_set.join_next().await {
-            let outcome = unwrap_join(joined);
-            let failed = !outcome.succeeded;
-            outcomes.push(outcome);
-            if failed && fail_fast {
+            if record_joined_outcome(joined, &mut outcomes, fail_fast) {
                 aborted = true;
                 join_set.abort_all();
                 break;
@@ -422,62 +444,20 @@ where
         }
     }
 
+    // Drain any aborted tasks so they unwind and run Drop cleanup (e.g. Parquet staging dirs)
+    // before `execute_run` returns.
+    if aborted {
+        while join_set.join_next().await.is_some() {}
+    }
+
     (outcomes, aborted)
-}
-
-fn validate_extraction_metadata_config(meta: &ExtractionMetadataConfig) -> Result<(), CliError> {
-    if !meta.enabled {
-        return Ok(());
-    }
-    for key in meta.tags.keys() {
-        if key.is_empty() {
-            return Err(CliError::config(
-                "extraction metadata tag key must not be empty",
-            ));
-        }
-        if (meta.include_extracted_at && key == EXTRACTED_AT_COLUMN)
-            || (meta.include_run_id && key == RUN_ID_COLUMN)
-        {
-            return Err(CliError::config(format!(
-                "extraction metadata tag '{key}' collides with standard metadata column"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn check_metadata_schema_collisions(
-    meta: &ExtractionMetadataConfig,
-    schema: &SchemaRef,
-) -> Result<(), CliError> {
-    if !meta.enabled {
-        return Ok(());
-    }
-    if meta.include_extracted_at && schema.index_of(EXTRACTED_AT_COLUMN).is_ok() {
-        return Err(CliError::config(format!(
-            "source schema already contains metadata column '{EXTRACTED_AT_COLUMN}'"
-        )));
-    }
-    if meta.include_run_id && schema.index_of(RUN_ID_COLUMN).is_ok() {
-        return Err(CliError::config(format!(
-            "source schema already contains metadata column '{RUN_ID_COLUMN}'"
-        )));
-    }
-    for key in meta.tags.keys() {
-        if schema.index_of(key).is_ok() {
-            return Err(CliError::config(format!(
-                "source schema already contains metadata tag column '{key}'"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn build_needed_connections(
     config: &TippetConfig,
     registry: &ConnectorRegistry,
     pipelines: &[ResolvedPipeline],
-) -> Result<HashMap<String, Arc<dyn Any + Send + Sync>>, CliError> {
+) -> Result<HashMap<String, ConnectionHandle>, CliError> {
     let mut needed = HashSet::new();
     for p in pipelines {
         if let Some(ref c) = p.source.connection {
@@ -506,7 +486,7 @@ fn build_needed_connections(
 async fn build_state_stores(
     config: &TippetConfig,
     registry: &ConnectorRegistry,
-    connections: &HashMap<String, Arc<dyn Any + Send + Sync>>,
+    connections: &HashMap<String, ConnectionHandle>,
     pipelines: &[ResolvedPipeline],
 ) -> Result<HashMap<ResolvedStateBackend, Arc<dyn StateStore>>, CliError> {
     let mut stores: HashMap<ResolvedStateBackend, Arc<dyn StateStore>> = HashMap::new();

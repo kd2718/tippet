@@ -61,6 +61,58 @@ impl ExtractionMetadataConfig {
             ..Self::default()
         }
     }
+
+    /// Validate static Extraction Metadata configuration rules (non-empty tag keys and
+    /// no collisions with enabled standard metadata columns).
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for key in self.tags.keys() {
+            if key.is_empty() {
+                return Err(Error::config(
+                    "extraction metadata tag key must not be empty",
+                ));
+            }
+            if (self.include_extracted_at && key == EXTRACTED_AT_COLUMN)
+                || (self.include_run_id && key == RUN_ID_COLUMN)
+            {
+                return Err(Error::config(format!(
+                    "extraction metadata tag '{key}' collides with standard metadata column"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that none of the configured Extraction Metadata columns collide with
+    /// columns already present in `source_schema`.
+    pub fn check_schema(&self, source_schema: &Schema) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let standard = self
+            .include_extracted_at
+            .then_some(EXTRACTED_AT_COLUMN)
+            .into_iter()
+            .chain(self.include_run_id.then_some(RUN_ID_COLUMN));
+        let tags = self.tags.keys().map(String::as_str);
+        check_column_collisions(source_schema, standard.chain(tags))
+    }
+}
+
+fn check_column_collisions<'a>(
+    source_schema: &Schema,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for column in columns {
+        if source_schema.index_of(column).is_ok() {
+            return Err(Error::SchemaCollision {
+                column: column.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Per-run batch decorator that stamps configured Extraction Metadata columns
@@ -79,6 +131,7 @@ impl MetadataDecorator {
         if !config.enabled {
             return Ok(None);
         }
+        config.validate()?;
 
         let mut metadata_fields = Vec::new();
         let extracted_at_micros = if config.include_extracted_at {
@@ -99,22 +152,8 @@ impl MetadataDecorator {
             None
         };
 
-        let standard_count = metadata_fields.len();
         let mut tags = Vec::with_capacity(config.tags.len());
         for (key, value) in &config.tags {
-            if key.is_empty() {
-                return Err(Error::config(
-                    "extraction metadata tag key must not be empty",
-                ));
-            }
-            if metadata_fields[..standard_count]
-                .iter()
-                .any(|f| f.name() == key)
-            {
-                return Err(Error::config(format!(
-                    "extraction metadata tag '{key}' collides with standard metadata column"
-                )));
-            }
             metadata_fields.push(Arc::new(Field::new(key, DataType::Utf8, false)));
             tags.push((key.clone(), value.clone()));
         }
@@ -132,14 +171,10 @@ impl MetadataDecorator {
     }
 
     pub(crate) fn check_schema(&self, source_schema: &Schema) -> Result<()> {
-        for field in &self.metadata_fields {
-            if source_schema.index_of(field.name()).is_ok() {
-                return Err(Error::SchemaCollision {
-                    column: field.name().clone(),
-                });
-            }
-        }
-        Ok(())
+        check_column_collisions(
+            source_schema,
+            self.metadata_fields.iter().map(|f| f.name().as_str()),
+        )
     }
 
     pub(crate) fn decorate_schema(&self, source_schema: &Schema) -> Result<SchemaRef> {

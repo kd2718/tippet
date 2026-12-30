@@ -12,6 +12,9 @@ use tippet_postgres::{
 use crate::config::{ResolvedSink, ResolvedSource};
 use crate::error::CliError;
 
+/// Type-erased handle to a reusable **Connection** instance owned by a **Connector**.
+pub type ConnectionHandle = Arc<dyn Any + Send + Sync>;
+
 /// Write statistics reported by a **Sink** after a **Pipeline** completes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SinkStats {
@@ -36,7 +39,7 @@ pub trait ConnectorFactory: Send + Sync {
         &self,
         name: &str,
         _settings: &toml::Table,
-    ) -> Result<Arc<dyn Any + Send + Sync>, CliError> {
+    ) -> Result<ConnectionHandle, CliError> {
         Err(CliError::config(format!(
             "connector '{}' does not support named connections (connection '{name}')",
             self.connector_type()
@@ -44,14 +47,23 @@ pub trait ConnectorFactory: Send + Sync {
     }
 
     /// Perform a non-mutating health check on a **Connection** during `--dry-run`.
-    async fn check_connection(&self, _conn: &Arc<dyn Any + Send + Sync>) -> Result<(), CliError> {
+    async fn check_connection(&self, _conn: &ConnectionHandle) -> Result<(), CliError> {
+        Ok(())
+    }
+
+    /// Validate **Source** configuration without starting extraction or allocating runtime handles.
+    fn validate_source(
+        &self,
+        _conn: Option<&ConnectionHandle>,
+        _source: &ResolvedSource,
+    ) -> Result<(), CliError> {
         Ok(())
     }
 
     /// Build a **Source** for a single resolved **Pipeline**.
     fn build_source(
         &self,
-        _conn: Option<&Arc<dyn Any + Send + Sync>>,
+        _conn: Option<&ConnectionHandle>,
         _source: &ResolvedSource,
     ) -> Result<Box<dyn Source>, CliError> {
         Err(CliError::config(format!(
@@ -68,7 +80,7 @@ pub trait ConnectorFactory: Send + Sync {
     /// Build a **Sink** for a single resolved **Pipeline**.
     fn build_sink(
         &self,
-        _conn: Option<&Arc<dyn Any + Send + Sync>>,
+        _conn: Option<&ConnectionHandle>,
         _sink: &ResolvedSink,
     ) -> Result<BuiltSink, CliError> {
         Err(CliError::config(format!(
@@ -80,7 +92,7 @@ pub trait ConnectorFactory: Send + Sync {
     /// Build a **State Store** backed by this **Connector**'s **Connection**.
     async fn build_state_store(
         &self,
-        _conn: &Arc<dyn Any + Send + Sync>,
+        _conn: &ConnectionHandle,
         _schema: Option<String>,
         _table: String,
     ) -> Result<Arc<dyn StateStore>, CliError> {
@@ -128,7 +140,7 @@ impl ConnectorRegistry {
 struct PostgresConnectorFactory;
 
 fn downcast_pg_conn<'a>(
-    conn: Option<&'a Arc<dyn Any + Send + Sync>>,
+    conn: Option<&'a ConnectionHandle>,
     context: &str,
 ) -> Result<&'a PostgresConnection, CliError> {
     let conn = conn.ok_or_else(|| {
@@ -151,7 +163,7 @@ impl ConnectorFactory for PostgresConnectorFactory {
         &self,
         name: &str,
         settings: &toml::Table,
-    ) -> Result<Arc<dyn Any + Send + Sync>, CliError> {
+    ) -> Result<ConnectionHandle, CliError> {
         let cfg: PostgresConnectionConfig = settings.clone().try_into().map_err(|err| {
             CliError::config(format!("invalid postgres connection '{name}': {err}"))
         })?;
@@ -161,7 +173,7 @@ impl ConnectorFactory for PostgresConnectorFactory {
         Ok(Arc::new(conn))
     }
 
-    async fn check_connection(&self, conn: &Arc<dyn Any + Send + Sync>) -> Result<(), CliError> {
+    async fn check_connection(&self, conn: &ConnectionHandle) -> Result<(), CliError> {
         let pg_conn = downcast_pg_conn(Some(conn), "check")?;
         pg_conn
             .check_connection()
@@ -169,9 +181,18 @@ impl ConnectorFactory for PostgresConnectorFactory {
             .map_err(|err| CliError::runtime(format!("postgres connection check failed: {err}")))
     }
 
+    fn validate_source(
+        &self,
+        conn: Option<&ConnectionHandle>,
+        source: &ResolvedSource,
+    ) -> Result<(), CliError> {
+        let _ = self.build_source(conn, source)?;
+        Ok(())
+    }
+
     fn build_source(
         &self,
-        conn: Option<&Arc<dyn Any + Send + Sync>>,
+        conn: Option<&ConnectionHandle>,
         source: &ResolvedSource,
     ) -> Result<Box<dyn Source>, CliError> {
         if let Some(unknown) = source.extra.keys().next() {
@@ -219,7 +240,7 @@ impl ConnectorFactory for PostgresConnectorFactory {
 
     async fn build_state_store(
         &self,
-        conn: &Arc<dyn Any + Send + Sync>,
+        conn: &ConnectionHandle,
         schema: Option<String>,
         table: String,
     ) -> Result<Arc<dyn StateStore>, CliError> {
@@ -261,7 +282,7 @@ impl ConnectorFactory for ParquetConnectorFactory {
 
     fn build_sink(
         &self,
-        _conn: Option<&Arc<dyn Any + Send + Sync>>,
+        _conn: Option<&ConnectionHandle>,
         sink: &ResolvedSink,
     ) -> Result<BuiltSink, CliError> {
         let cfg = parse_parquet_config(sink)?;
