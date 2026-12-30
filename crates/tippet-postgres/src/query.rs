@@ -24,6 +24,14 @@ pub(crate) fn quote_ident(ident: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// Safely double-quote an optionally schema-qualified PostgreSQL table name.
+pub(crate) fn quote_table(schema: Option<&str>, table: &str) -> String {
+    match schema {
+        Some(s) => format!("{}.{}", quote_ident(s), quote_ident(table)),
+        None => quote_ident(table),
+    }
+}
+
 /// Build the base SQL query for a `PostgresSourceConfig`.
 ///
 /// In table mode, appends `WHERE "<cursor_column>" > $1` only when
@@ -37,10 +45,7 @@ pub fn build_base_sql(
 
     match &config.mode {
         SourceMode::Table { schema, table } => {
-            let target = match schema {
-                Some(s) => format!("{}.{}", quote_ident(s), quote_ident(table)),
-                None => quote_ident(table),
-            };
+            let target = quote_table(schema.as_deref(), table);
             if has_prior_cursor
                 && let Some(ref cursor_col) = config.cursor_column
             {

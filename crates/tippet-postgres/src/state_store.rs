@@ -4,7 +4,7 @@ use tokio_postgres::error::SqlState;
 use crate::config::PostgresStateStoreConfig;
 use crate::connection::PostgresConnection;
 use crate::error::PostgresError;
-use crate::query::quote_ident;
+use crate::query::quote_table;
 
 /// Pre-rendered SQL statements for a configured `PostgresStateStore` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,10 +18,7 @@ impl StateStoreSql {
     pub(crate) fn from_config(config: &PostgresStateStoreConfig) -> Result<Self, PostgresError> {
         config.validate()?;
 
-        let target = match &config.schema {
-            Some(schema) => format!("{}.{}", quote_ident(schema), quote_ident(&config.table)),
-            None => quote_ident(&config.table),
-        };
+        let target = quote_table(config.schema.as_deref(), &config.table);
 
         Ok(Self {
             create_table: format!(

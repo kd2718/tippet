@@ -451,6 +451,24 @@ async fn drop_test_table(url: &str, table: &str) {
         .unwrap();
 }
 
+async fn delete_test_state_rows(url: &str, table: &str, prefix: &str) {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let escaped = table.replace('"', "\"\"");
+    let pattern = format!("{prefix}_%");
+    client
+        .execute(
+            &format!(r#"DELETE FROM "{escaped}" WHERE pipeline_id LIKE $1"#),
+            &[&pattern],
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn live_postgres_state_store_auto_creates_table_upserts_and_isolates_pipelines() {
     let Some(url) = test_postgres_url() else {
@@ -567,6 +585,8 @@ async fn live_postgres_state_store_concurrent_upserts_and_default_table() {
         );
         assert_eq!(loaded.cursor_value, Some(json!(i * 10)));
     }
+
+    delete_test_state_rows(&url, DEFAULT_STATE_TABLE, &run_prefix).await;
 }
 
 #[tokio::test]
