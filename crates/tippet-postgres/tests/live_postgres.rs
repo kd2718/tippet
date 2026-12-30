@@ -437,32 +437,37 @@ async fn live_shared_connection_pool_serves_concurrent_pipelines() {
     assert!(r2.rows_transferred >= 6);
 }
 
-async fn drop_test_table(url: &str, table: &str) {
+async fn connect_test_client(url: &str) -> tokio_postgres::Client {
     let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
         .await
         .unwrap();
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    let escaped = table.replace('"', "\"\"");
     client
-        .execute(&format!(r#"DROP TABLE IF EXISTS "{escaped}""#), &[])
+}
+
+fn quote_ident(ident: &str) -> String {
+    format!(r#""{}""#, ident.replace('"', "\"\""))
+}
+
+async fn drop_test_table(url: &str, table: &str) {
+    let client = connect_test_client(url).await;
+    client
+        .execute(&format!("DROP TABLE IF EXISTS {}", quote_ident(table)), &[])
         .await
         .unwrap();
 }
 
 async fn delete_test_state_rows(url: &str, table: &str, prefix: &str) {
-    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let escaped = table.replace('"', "\"\"");
+    let client = connect_test_client(url).await;
     let pattern = format!("{prefix}_%");
     client
         .execute(
-            &format!(r#"DELETE FROM "{escaped}" WHERE pipeline_id LIKE $1"#),
+            &format!(
+                "DELETE FROM {} WHERE pipeline_id LIKE $1",
+                quote_ident(table)
+            ),
             &[&pattern],
         )
         .await
