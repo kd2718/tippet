@@ -184,11 +184,13 @@ def _start_reviewer(job):
 async def _run_code_review(base_ref, effective_spec):
     phase("Code Review")
 
+    # Always run Standards; skip spawning a Spec agent when there is no spec.
     standards_job = ("Review: Standards", _standards_prompt(base_ref))
     if not effective_spec:
         standards = await _start_reviewer(standards_job)
         return standards, SKIPPED_SPEC_REVIEW
 
+    # Run both axes concurrently in fresh contexts; results stay in input order.
     spec_job = ("Review: Spec", _spec_prompt(base_ref, effective_spec))
     standards, spec = await parallel([standards_job, spec_job], _start_reviewer)
     return standards, spec
