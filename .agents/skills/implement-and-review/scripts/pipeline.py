@@ -55,10 +55,7 @@ def _require_arg(name):
 
 
 def _implement_prompt(task, branch, base_ref, spec_source):
-    if spec_source:
-        spec_line = spec_source
-    else:
-        spec_line = "(none provided; check the ticket or repo docs)"
+    spec_line = spec_source if spec_source else "(none provided; check the ticket or repo docs)"
     return (
         f"Implement task on branch {branch}\n\n"
         f"## Inputs\n"
@@ -129,10 +126,7 @@ def _spec_prompt(base_ref, effective_spec):
 
 
 def _fix_prompt(branch, base_ref, effective_spec, standards_report, spec_report):
-    if effective_spec:
-        spec_line = effective_spec
-    else:
-        spec_line = "(no spec available)"
+    spec_line = effective_spec if effective_spec else "(no spec available)"
     return (
         f"Fix code-review findings on branch {branch}\n\n"
         f"## Context\n"
