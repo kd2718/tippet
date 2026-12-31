@@ -30,6 +30,7 @@ FINDING_SCHEMA = {
         "end_line": {"type": "integer"},
         "issue": {"type": "string"},
         "proposed_solution": {"type": "string"},
+        "details": {"type": "string"},
     },
     "required": [
         "id",
@@ -39,6 +40,7 @@ FINDING_SCHEMA = {
         "start_line",
         "issue",
         "proposed_solution",
+        "details",
     ],
 }
 
@@ -95,6 +97,7 @@ VERIFY_FINDING_SCHEMA = {
         "end_line": {"type": "integer"},
         "issue": {"type": "string"},
         "proposed_solution": {"type": "string"},
+        "details": {"type": "string"},
     },
     "required": [
         "id",
@@ -104,6 +107,7 @@ VERIFY_FINDING_SCHEMA = {
         "start_line",
         "issue",
         "proposed_solution",
+        "details",
     ],
 }
 
@@ -199,6 +203,16 @@ def _format_decision_group(heading, findings, workspace_root):
         lines.append(f"- **[{finding['id']}] {finding['title']}**{link_suffix}")
         lines.append(f"  - **Issue:** {finding['issue']}")
         lines.append(f"  - **Proposed solution:** {finding['proposed_solution']}")
+        details = (finding.get("details") or "").strip()
+        if details:
+            lines.append("  <details>")
+            lines.append("  <summary>Details</summary>")
+            lines.append("")
+            for detail_line in details.splitlines():
+                indented = f"  {detail_line}" if detail_line.strip() else ""
+                lines.append(indented)
+            lines.append("")
+            lines.append("  </details>")
     return "\n".join(lines)
 
 
@@ -282,8 +296,10 @@ def _standards_prompt(base_ref):
         f"or trade-off the user should decide on.\n"
         f"   - `file`: workspace-relative path.\n"
         f"   - `start_line` / `end_line`: 1-based line numbers (`0` if file-level).\n"
-        f"   - `issue`: concise 1-2 sentences citing the standard rule or smell name.\n"
-        f"   - `proposed_solution`: concise 1-2 sentence concrete fix.\n"
+        f"   - `issue`: 1 concise sentence citing the standard rule or smell name.\n"
+        f"   - `proposed_solution`: 1 concise sentence concrete fix.\n"
+        f"   - `details`: 2-4 concise sentences explaining why it is a problem (bug/maintenance risk "
+        f"or violated invariant) and why it is worth changing (what improves vs. leaving it as-is).\n"
         f"5. Call `finish` with `finding_count`, `worst_issue` (or `\"none\"`), and `findings`."
     )
 
@@ -308,8 +324,10 @@ def _spec_prompt(base_ref, effective_spec):
         f"API/contract change, or scope-creep removal the user should decide on.\n"
         f"   - `file`: workspace-relative path.\n"
         f"   - `start_line` / `end_line`: 1-based line numbers (`0` if file-level).\n"
-        f"   - `issue`: concise 1-2 sentences quoting the spec line.\n"
-        f"   - `proposed_solution`: concise 1-2 sentence concrete fix.\n"
+        f"   - `issue`: 1 concise sentence quoting the spec line.\n"
+        f"   - `proposed_solution`: 1 concise sentence concrete fix.\n"
+        f"   - `details`: 2-4 concise sentences explaining why it is a problem (bug/maintenance risk "
+        f"or violated invariant) and why it is worth changing (what improves vs. leaving it as-is).\n"
         f"5. Call `finish` with `finding_count`, `worst_issue` (or `\"none\"`), and `findings`."
     )
 
@@ -334,7 +352,8 @@ def _fix_prompt(branch, base_ref, effective_spec, auto_fix_findings, held_back_f
         f"1. Verify the current git branch is `{branch}` before making edits.\n"
         f"2. Apply ONLY the `auto_fix` findings listed above. If an item turns out non-trivial, "
         f"ambiguous, or risky once inspecting the code, do not force an edit — return it in "
-        f"`deferred` with `tier: \"needs_review\"` and a clear `proposed_solution`.\n"
+        f"`deferred` with `tier: \"needs_review\"`, a clear `proposed_solution`, and `details` "
+        f"explaining why it is a problem and why it was deferred for human judgement.\n"
         f"3. Leave all held-back findings untouched for the human.\n"
         f"4. Read `.agents/skills/tdd/SKILL.md` for any behavior changes. Run typechecking and the "
         f"full test suite before committing.\n"
@@ -385,7 +404,8 @@ def _verify_prompt(base_ref, impl_head, effective_spec, applied_fixes, held_back
         f"   - `verified_fix_ids`: IDs of applied fixes verified clean\n"
         f"   - `remaining_findings`: any unresolved or newly introduced issues using IDs `VER-1`, "
         f"`VER-2`, ..., tagged with `axis` (`\"standards\"` or `\"spec\"`), workspace-relative `file`, "
-        f"1-based `start_line` / `end_line` (`0` if file-level), `issue`, and `proposed_solution`"
+        f"1-based `start_line` / `end_line` (`0` if file-level), `issue`, `proposed_solution`, and "
+        f"`details` (2-4 concise sentences explaining why it is a problem and why it is worth changing)"
     )
 
 
