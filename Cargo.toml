@@ -5,6 +5,7 @@ members = [
     "crates/tippet-postgres",
     "crates/tippet-parquet",
     "crates/tippet-cli",
+    "crates/tippet-python",
 ]
 
 [workspace.package]

@@ -1,0 +1,199 @@
+use arrow_array::RecordBatch;
+use arrow_array::ffi_stream::ArrowArrayStreamReader;
+use arrow_schema::SchemaRef;
+use futures_util::stream;
+use pyo3::exceptions::PyStopIteration;
+use pyo3::prelude::*;
+use tippet_core::{Error as CoreError, ExtractOptions, RecordBatchStream, Result, Source, async_trait};
+use tokio::sync::mpsc;
+
+use crate::arrow_bridge::{ImportedArrow, import_arrow_from_py, import_schema_from_py};
+use crate::error::PythonSourceError;
+
+/// Wraps a synchronous Python **Source** object as a `tippet_core::Source`.
+pub struct PySourceAdapter {
+    source_obj: Py<PyAny>,
+    cached_schema: Option<SchemaRef>,
+}
+
+impl PySourceAdapter {
+    /// Validate that `source` implements `extract()` and eagerly resolve its
+    /// optional `schema()` once (so `has_static_schema()` is accurate without
+    /// calling `schema()` twice).
+    pub fn prepare(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if !source.hasattr("extract")? {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "source must define an extract(options) method returning an iterator of Arrow objects",
+            ));
+        }
+
+        let cached_schema = resolve_static_schema(py, source)?;
+        Ok(Self {
+            source_obj: source.clone().unbind(),
+            cached_schema,
+        })
+    }
+
+    pub fn static_schema(&self) -> Option<&SchemaRef> {
+        self.cached_schema.as_ref()
+    }
+}
+
+fn resolve_static_schema(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<Option<SchemaRef>> {
+    if !source.hasattr("schema")? {
+        return Ok(None);
+    }
+    let schema_attr = source.getattr("schema")?;
+    if schema_attr.is_none() {
+        return Ok(None);
+    }
+    if schema_attr
+        .getattr("_tippet_is_default_schema")
+        .ok()
+        .and_then(|v| v.extract::<bool>().ok())
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+
+    let result = if schema_attr.is_callable() {
+        schema_attr.call0()?
+    } else {
+        schema_attr
+    };
+
+    if result.is_none() {
+        return Ok(None);
+    }
+
+    let _ = py;
+    import_schema_from_py(&result).map(Some)
+}
+
+fn wrap_py_err(py: Python<'_>, err: PyErr) -> CoreError {
+    CoreError::source(PythonSourceError::new(py, err))
+}
+
+fn build_py_extract_options(py: Python<'_>, options: &ExtractOptions) -> PyResult<Py<PyAny>> {
+    let mod_source = py.import("tippet.source")?;
+    let cls = mod_source.getattr("ExtractOptions")?;
+    let obj = cls.call1((options.batch_size, py.None()))?;
+    Ok(obj.unbind())
+}
+
+fn call_extract_iter(
+    py: Python<'_>,
+    source_obj: &Py<PyAny>,
+    options: &ExtractOptions,
+) -> std::result::Result<Py<PyAny>, CoreError> {
+    let py_options = build_py_extract_options(py, options).map_err(|e| wrap_py_err(py, e))?;
+    let source_bound = source_obj.bind(py);
+    let iterable = source_bound
+        .call_method1("extract", (py_options,))
+        .map_err(|e| wrap_py_err(py, e))?;
+    let iter = iterable.try_iter().map_err(|e| wrap_py_err(py, e))?;
+    Ok(iter.into_any().unbind())
+}
+
+enum NextItem {
+    Batch(RecordBatch),
+    Stream(ArrowArrayStreamReader),
+    Done,
+}
+
+fn pull_next_item(py: Python<'_>, iter_obj: &Py<PyAny>) -> std::result::Result<NextItem, CoreError> {
+    let iter = iter_obj.bind(py);
+    let item = match iter.call_method0("__next__") {
+        Ok(val) => val,
+        Err(err) if err.is_instance_of::<PyStopIteration>(py) => return Ok(NextItem::Done),
+        Err(err) => return Err(wrap_py_err(py, err)),
+    };
+
+    match import_arrow_from_py(&item) {
+        Ok(ImportedArrow::Batch(batch)) => Ok(NextItem::Batch(batch)),
+        Ok(ImportedArrow::Stream(reader)) => Ok(NextItem::Stream(reader)),
+        Err(err) => Err(wrap_py_err(py, err)),
+    }
+}
+
+fn pull_next_from_stream(
+    reader: &mut ArrowArrayStreamReader,
+) -> Option<std::result::Result<RecordBatch, CoreError>> {
+    reader.next().map(|res| res.map_err(CoreError::source))
+}
+
+#[async_trait]
+impl Source for PySourceAdapter {
+    fn has_static_schema(&self) -> bool {
+        self.cached_schema.is_some()
+    }
+
+    async fn schema(&self) -> Result<SchemaRef> {
+        self.cached_schema
+            .clone()
+            .ok_or_else(|| CoreError::config("source does not declare a static schema"))
+    }
+
+    async fn extract(&self, options: ExtractOptions) -> Result<RecordBatchStream> {
+        let source_obj = Python::attach(|py| self.source_obj.clone_ref(py));
+        let iter_obj =
+            tokio::task::spawn_blocking(move || Python::attach(|py| call_extract_iter(py, &source_obj, &options)))
+                .await
+                .map_err(|err| CoreError::TaskJoin(err.to_string()))??;
+
+        let (tx, rx) = mpsc::channel::<Result<RecordBatch>>(2);
+
+        tokio::task::spawn_blocking(move || {
+            let mut active_stream: Option<ArrowArrayStreamReader> = None;
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+
+                if let Some(ref mut reader) = active_stream {
+                    // Hold the GIL while advancing the C Arrow stream in case it is backed
+                    // by a Python generator / RecordBatchReader callback.
+                    let next = Python::attach(|_| pull_next_from_stream(reader));
+                    match next {
+                        Some(Ok(batch)) => {
+                            if tx.blocking_send(Ok(batch)).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Some(Err(err)) => {
+                            let _ = tx.blocking_send(Err(err));
+                            break;
+                        }
+                        None => {
+                            active_stream = None;
+                            continue;
+                        }
+                    }
+                }
+
+                let next = Python::attach(|py| pull_next_item(py, &iter_obj));
+                match next {
+                    Ok(NextItem::Batch(batch)) => {
+                        if tx.blocking_send(Ok(batch)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(NextItem::Stream(reader)) => {
+                        active_stream = Some(reader);
+                    }
+                    Ok(NextItem::Done) => break,
+                    Err(err) => {
+                        let _ = tx.blocking_send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let batch_stream = stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Box::pin(batch_stream))
+    }
+}
