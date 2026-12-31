@@ -307,19 +307,17 @@ write_mode = "append"
         let row = client
             .query_one(
                 &format!(
-                    "SELECT cursor_value::text FROM {} WHERE pipeline_id = $1",
+                    "SELECT cursor::text FROM {} WHERE pipeline_id = $1",
                     quote_ident(&state_table)
                 ),
                 &[&"actors_pg"],
             )
             .await
             .map_err(|e| format!("query state table: {e}"))?;
-        let cursor_text: Option<String> = row.get(0);
-        let cursor_json: Option<Value> = cursor_text
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .map_err(|e| format!("parse cursor_value JSON: {e}"))?;
-        if cursor_json.as_ref().is_none_or(Value::is_null) {
+        let cursor_text: String = row.get(0);
+        let cursor_json: Value = serde_json::from_str(&cursor_text)
+            .map_err(|e| format!("parse cursor JSON: {e}"))?;
+        if cursor_json["cursor_value"].is_null() {
             return Err(format!(
                 "expected non-null cursor_value in Postgres state table, got {cursor_json:?}"
             ));
