@@ -150,8 +150,7 @@ def _format_file_link(workspace_root, rel_path, start_line=0, end_line=0):
     raw = (rel_path or "").strip()
     if not raw:
         return ""
-    candidate = Path(raw)
-    abs_path = candidate if candidate.is_absolute() else Path(workspace_root) / raw.lstrip("./")
+    abs_path = Path(workspace_root) / Path(raw)
     uri = abs_path.as_uri()
     name = abs_path.name
     start = start_line or 0
