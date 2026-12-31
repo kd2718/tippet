@@ -139,7 +139,8 @@ impl Pipeline {
         let decorator = MetadataDecorator::for_run(&self.config.extraction_metadata)?;
         let cursor_column = state_ctx.as_ref().and_then(|ctx| ctx.cursor_column.clone());
 
-        let mut cursor_tracker = if self.source.has_static_schema() {
+        let has_static_schema = self.source.has_static_schema();
+        let mut cursor_tracker = if has_static_schema {
             if decorator.is_some() || cursor_column.is_some() {
                 let schema = self.source.schema().await?;
                 if let Some(ref dec) = decorator {
@@ -153,7 +154,7 @@ impl Pipeline {
                 None
             }
         } else {
-            cursor_column.map(CursorTracker::lazy)
+            cursor_column.map(CursorTracker::deferred)
         };
 
         let prior_cursor = match &state_ctx {
@@ -192,29 +193,23 @@ impl Pipeline {
 
         while let Some(batch) = rx.recv().await {
             let batch_rows = batch.num_rows() as u64;
-            if batches_processed == 0
-                && let Some(ref dec) = decorator
-                && let Err(err) = dec.check_schema(batch.schema().as_ref())
-            {
-                drop(rx);
-                producer.abort_and_join().await;
-                return Err(err);
+            let result = async {
+                if !has_static_schema
+                    && batches_processed == 0
+                    && let Some(ref dec) = decorator
+                {
+                    dec.check_schema(batch.schema().as_ref())?;
+                }
+                if let Some(ref mut tracker) = cursor_tracker {
+                    tracker.observe_batch(&batch)?;
+                }
+                match &decorator {
+                    Some(dec) => self.sink.write_batch(dec.decorate_batch(batch)?).await,
+                    None => self.sink.write_batch(batch).await,
+                }
             }
-            if let Some(ref mut tracker) = cursor_tracker
-                && let Err(err) = tracker.observe_batch(&batch)
-            {
-                drop(rx);
-                producer.abort_and_join().await;
-                return Err(err);
-            }
-            let write_result = match &decorator {
-                Some(dec) => match dec.decorate_batch(batch) {
-                    Ok(decorated) => self.sink.write_batch(decorated).await,
-                    Err(err) => Err(err),
-                },
-                None => self.sink.write_batch(batch).await,
-            };
-            if let Err(err) = write_result {
+            .await;
+            if let Err(err) = result {
                 drop(rx);
                 producer.abort_and_join().await;
                 return Err(err);
