@@ -388,14 +388,40 @@ fn resolve_cursor_column(column: &str, schema: &Schema) -> Result<(DataType, Cur
     Ok((data_type, cursor_type))
 }
 
+fn parse_prior(
+    column: &str,
+    data_type: &DataType,
+    cursor_type: CursorType,
+    prior_value: Option<&Value>,
+) -> Result<Option<(Value, CursorScalar)>> {
+    let Some(v) = prior_value else {
+        return Ok(None);
+    };
+    let parsed = cursor_type.parse_json(v).ok_or_else(|| {
+        Error::config(format!(
+            "persisted cursor_value {v} is incompatible with cursor_column '{column}' of type {data_type}"
+        ))
+    })?;
+    Ok(Some((v.clone(), parsed)))
+}
+
+enum TrackerState {
+    Pending {
+        prior: Option<Value>,
+    },
+    Initialized {
+        data_type: DataType,
+        cursor_type: CursorType,
+        prior: Option<(Value, CursorScalar)>,
+        observed_max: Option<CursorScalar>,
+    },
+}
+
 /// Tracks the maximum value observed for a configured `cursor_column` across
 /// batches in a single `Pipeline` run, without regressing any prior `Cursor`.
 pub(crate) struct CursorTracker {
     column: String,
-    data_type: DataType,
-    cursor_type: CursorType,
-    prior: Option<(Value, CursorScalar)>,
-    observed_max: Option<CursorScalar>,
+    state: TrackerState,
 }
 
 impl CursorTracker {
@@ -404,31 +430,63 @@ impl CursorTracker {
 
         Ok(Self {
             column,
-            data_type,
-            cursor_type,
-            prior: None,
-            observed_max: None,
+            state: TrackerState::Initialized {
+                data_type,
+                cursor_type,
+                prior: None,
+                observed_max: None,
+            },
         })
     }
 
+    pub(crate) fn lazy(column: String) -> Self {
+        Self {
+            column,
+            state: TrackerState::Pending { prior: None },
+        }
+    }
+
     pub(crate) fn seed_prior(&mut self, prior_value: Option<Value>) -> Result<()> {
-        self.prior = match prior_value {
-            Some(v) => {
-                let parsed = self.cursor_type.parse_json(&v).ok_or_else(|| {
-                    Error::config(format!(
-                        "persisted cursor_value {v} is incompatible with cursor_column '{}' of type {}",
-                        self.column, self.data_type
-                    ))
-                })?;
-                Some((v, parsed))
+        match &mut self.state {
+            TrackerState::Pending { prior } => {
+                *prior = prior_value;
+                Ok(())
             }
-            None => None,
-        };
-        Ok(())
+            TrackerState::Initialized {
+                data_type,
+                cursor_type,
+                prior,
+                ..
+            } => {
+                *prior = parse_prior(&self.column, data_type, *cursor_type, prior_value.as_ref())?;
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn observe_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         let schema = batch.schema();
+        if let TrackerState::Pending { prior } = &self.state {
+            let (data_type, cursor_type) = resolve_cursor_column(&self.column, schema.as_ref())?;
+            let parsed_prior = parse_prior(&self.column, &data_type, cursor_type, prior.as_ref())?;
+            self.state = TrackerState::Initialized {
+                data_type,
+                cursor_type,
+                prior: parsed_prior,
+                observed_max: None,
+            };
+        }
+
+        let TrackerState::Initialized {
+            data_type,
+            cursor_type,
+            observed_max,
+            ..
+        } = &mut self.state
+        else {
+            unreachable!("CursorTracker must be initialized before observing a batch");
+        };
+
         let idx = schema.index_of(&self.column).map_err(|_| {
             Error::config(format!(
                 "cursor_column '{}' not found in batch schema",
@@ -436,35 +494,44 @@ impl CursorTracker {
             ))
         })?;
         let col = batch.column(idx);
-        if col.data_type() != &self.data_type {
+        if col.data_type() != data_type {
             return Err(Error::config(format!(
                 "cursor_column '{}' data type changed from {} to {}",
                 self.column,
-                self.data_type,
+                data_type,
                 col.data_type()
             )));
         }
 
-        if let Some(batch_max) = self.cursor_type.max_in_array(col.as_ref())? {
-            let should_replace = match &self.observed_max {
+        if let Some(batch_max) = cursor_type.max_in_array(col.as_ref())? {
+            let should_replace = match observed_max {
                 Some(current) => {
                     matches!(batch_max.cmp_same_kind(current), Some(Ordering::Greater))
                 }
                 None => true,
             };
             if should_replace {
-                self.observed_max = Some(batch_max);
+                *observed_max = Some(batch_max);
             }
         }
         Ok(())
     }
 
     pub(crate) fn finish(self) -> Result<Option<Value>> {
-        let Some(observed) = self.observed_max else {
-            return Ok(self.prior.map(|(v, _)| v));
+        let (prior, observed_max) = match self.state {
+            TrackerState::Pending { prior } => return Ok(prior),
+            TrackerState::Initialized {
+                prior,
+                observed_max,
+                ..
+            } => (prior, observed_max),
         };
 
-        if let Some((prior_val, prior_scalar)) = self.prior
+        let Some(observed) = observed_max else {
+            return Ok(prior.map(|(v, _)| v));
+        };
+
+        if let Some((prior_val, prior_scalar)) = prior
             && !matches!(
                 observed.cmp_same_kind(&prior_scalar),
                 Some(Ordering::Greater)

@@ -139,17 +139,21 @@ impl Pipeline {
         let decorator = MetadataDecorator::for_run(&self.config.extraction_metadata)?;
         let cursor_column = state_ctx.as_ref().and_then(|ctx| ctx.cursor_column.clone());
 
-        let mut cursor_tracker = if decorator.is_some() || cursor_column.is_some() {
-            let schema = self.source.schema().await?;
-            if let Some(ref dec) = decorator {
-                dec.check_schema(schema.as_ref())?;
-            }
-            match cursor_column {
-                Some(col) => Some(CursorTracker::new(col, schema.as_ref())?),
-                None => None,
+        let mut cursor_tracker = if self.source.has_static_schema() {
+            if decorator.is_some() || cursor_column.is_some() {
+                let schema = self.source.schema().await?;
+                if let Some(ref dec) = decorator {
+                    dec.check_schema(schema.as_ref())?;
+                }
+                match cursor_column {
+                    Some(col) => Some(CursorTracker::new(col, schema.as_ref())?),
+                    None => None,
+                }
+            } else {
+                None
             }
         } else {
-            None
+            cursor_column.map(CursorTracker::lazy)
         };
 
         let prior_cursor = match &state_ctx {
@@ -188,6 +192,14 @@ impl Pipeline {
 
         while let Some(batch) = rx.recv().await {
             let batch_rows = batch.num_rows() as u64;
+            if batches_processed == 0
+                && let Some(ref dec) = decorator
+                && let Err(err) = dec.check_schema(batch.schema().as_ref())
+            {
+                drop(rx);
+                producer.abort_and_join().await;
+                return Err(err);
+            }
             if let Some(ref mut tracker) = cursor_tracker
                 && let Err(err) = tracker.observe_batch(&batch)
             {
