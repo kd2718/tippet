@@ -1,5 +1,6 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+mod common;
+
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{
@@ -7,6 +8,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::Utc;
+use common::{FakeSink, SpyStateStore, TestError};
 use futures_util::stream;
 use serde_json::json;
 use tempfile::TempDir;
@@ -55,65 +57,6 @@ impl Source for RecordingSource {
         *self.observed_cursor.lock().unwrap() = Some(options.cursor);
         let items: Vec<Result<RecordBatch>> = self.batches.iter().cloned().map(Ok).collect();
         Ok(Box::pin(stream::iter(items)))
-    }
-}
-
-#[derive(Default)]
-struct SinkState {
-    received: Mutex<Vec<RecordBatch>>,
-    finished: AtomicBool,
-}
-
-struct FakeSink {
-    state: Arc<SinkState>,
-}
-
-impl FakeSink {
-    fn new() -> (Self, Arc<SinkState>) {
-        let state = Arc::new(SinkState::default());
-        (
-            Self {
-                state: Arc::clone(&state),
-            },
-            state,
-        )
-    }
-}
-
-#[async_trait]
-impl Sink for FakeSink {
-    async fn write_batch(&mut self, batch: RecordBatch) -> Result<()> {
-        self.state.received.lock().unwrap().push(batch);
-        Ok(())
-    }
-
-    async fn finish(&mut self) -> Result<()> {
-        self.state.finished.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct SpyStateStore {
-    entries: Mutex<HashMap<String, Cursor>>,
-    get_calls: AtomicUsize,
-    set_calls: AtomicUsize,
-}
-
-#[async_trait]
-impl StateStore for SpyStateStore {
-    async fn get(&self, pipeline_id: &str) -> Result<Option<Cursor>> {
-        self.get_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.entries.lock().unwrap().get(pipeline_id).cloned())
-    }
-
-    async fn set(&self, cursor: &Cursor) -> Result<()> {
-        self.set_calls.fetch_add(1, Ordering::SeqCst);
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(cursor.pipeline_id.clone(), cursor.clone());
-        Ok(())
     }
 }
 
@@ -615,17 +558,6 @@ async fn missing_cursor_column_fails_fast_before_extraction() {
     assert!(!sink_state.finished.load(Ordering::SeqCst));
 }
 
-#[derive(Debug)]
-struct TestFailure(&'static str);
-
-impl std::fmt::Display for TestFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for TestFailure {}
-
 struct FailingMidStreamSource {
     good_batches: Vec<RecordBatch>,
     error_message: &'static str,
@@ -640,7 +572,7 @@ impl Source for FailingMidStreamSource {
     async fn extract(&self, _options: ExtractOptions) -> Result<RecordBatchStream> {
         let mut items: Vec<Result<RecordBatch>> =
             self.good_batches.iter().cloned().map(Ok).collect();
-        items.push(Err(Error::source(TestFailure(self.error_message))));
+        items.push(Err(Error::source(TestError(self.error_message))));
         Ok(Box::pin(stream::iter(items)))
     }
 }
@@ -654,14 +586,14 @@ struct FailingSink {
 impl Sink for FailingSink {
     async fn write_batch(&mut self, _batch: RecordBatch) -> Result<()> {
         if self.fail_on_write {
-            return Err(Error::sink(TestFailure("write failed")));
+            return Err(Error::sink(TestError("write failed")));
         }
         Ok(())
     }
 
     async fn finish(&mut self) -> Result<()> {
         if self.fail_on_finish {
-            return Err(Error::sink(TestFailure("finish failed")));
+            return Err(Error::sink(TestError("finish failed")));
         }
         Ok(())
     }

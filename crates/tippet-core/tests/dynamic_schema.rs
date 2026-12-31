@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,28 +10,30 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::Utc;
+use common::{DropGuard, FakeSink, SpyStateStore, TestError, make_id_name_batch as make_batch};
 use futures_util::stream;
 use serde_json::json;
 use tempfile::TempDir;
 use tippet_core::{
     Cursor, EXTRACTED_AT_COLUMN, Error, ExtractOptions, ExtractionMetadataConfig, FileStateStore,
-    Pipeline, PipelineConfig, RUN_ID_COLUMN, RecordBatchStream, Result, Sink, Source, StateConfig,
+    Pipeline, PipelineConfig, RUN_ID_COLUMN, RecordBatchStream, Result, Source, StateConfig,
     StateStore, async_trait,
 };
 use uuid::Uuid;
 
-fn source_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
+fn make_colliding_batch(column_name: &str, id: i64, value: &str) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, true),
-    ]))
-}
-
-fn make_batch(ids: &[i64], names: &[Option<&str>]) -> RecordBatch {
-    let id_col = Int64Array::from(ids.to_vec());
-    let name_col = StringArray::from(names.to_vec());
-    RecordBatch::try_new(source_schema(), vec![Arc::new(id_col), Arc::new(name_col)])
-        .expect("valid test batch")
+        Field::new(column_name, DataType::Utf8, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![id])),
+            Arc::new(StringArray::from(vec![Some(value)])),
+        ],
+    )
+    .expect("valid colliding test batch")
 }
 
 struct DynamicSource {
@@ -74,14 +78,6 @@ impl Source for DynamicSource {
     }
 }
 
-struct DropGuard(Arc<AtomicBool>);
-
-impl Drop for DropGuard {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 struct StallingDynamicSource {
     ready_batches: Vec<RecordBatch>,
     stream_dropped: Arc<AtomicBool>,
@@ -114,65 +110,6 @@ impl Source for StallingDynamicSource {
             },
         );
         Ok(Box::pin(s))
-    }
-}
-
-#[derive(Default)]
-struct SinkState {
-    received: Mutex<Vec<RecordBatch>>,
-    finished: AtomicBool,
-}
-
-struct FakeSink {
-    state: Arc<SinkState>,
-}
-
-impl FakeSink {
-    fn new() -> (Self, Arc<SinkState>) {
-        let state = Arc::new(SinkState::default());
-        (
-            Self {
-                state: Arc::clone(&state),
-            },
-            state,
-        )
-    }
-}
-
-#[async_trait]
-impl Sink for FakeSink {
-    async fn write_batch(&mut self, batch: RecordBatch) -> Result<()> {
-        self.state.received.lock().unwrap().push(batch);
-        Ok(())
-    }
-
-    async fn finish(&mut self) -> Result<()> {
-        self.state.finished.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct SpyStateStore {
-    entries: Mutex<HashMap<String, Cursor>>,
-    get_calls: AtomicUsize,
-    set_calls: AtomicUsize,
-}
-
-#[async_trait]
-impl StateStore for SpyStateStore {
-    async fn get(&self, pipeline_id: &str) -> Result<Option<Cursor>> {
-        self.get_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.entries.lock().unwrap().get(pipeline_id).cloned())
-    }
-
-    async fn set(&self, cursor: &Cursor) -> Result<()> {
-        self.set_calls.fetch_add(1, Ordering::SeqCst);
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(cursor.pipeline_id.clone(), cursor.clone());
-        Ok(())
     }
 }
 
@@ -259,31 +196,8 @@ async fn dynamic_source_decorates_batches_with_extraction_metadata_without_calli
 
 #[tokio::test]
 async fn dynamic_source_first_batch_metadata_collision_fails_before_sink_write_or_finish() {
-    let schema_extracted_at = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new(EXTRACTED_AT_COLUMN, DataType::Utf8, true),
-    ]));
-    let batch_extracted_at = RecordBatch::try_new(
-        schema_extracted_at,
-        vec![
-            Arc::new(Int64Array::from(vec![1])),
-            Arc::new(StringArray::from(vec![Some("existing")])),
-        ],
-    )
-    .unwrap();
-
-    let schema_run_id = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new(RUN_ID_COLUMN, DataType::Utf8, true),
-    ]));
-    let batch_run_id = RecordBatch::try_new(
-        schema_run_id,
-        vec![
-            Arc::new(Int64Array::from(vec![1])),
-            Arc::new(StringArray::from(vec![Some("existing")])),
-        ],
-    )
-    .unwrap();
+    let batch_extracted_at = make_colliding_batch(EXTRACTED_AT_COLUMN, 1, "existing");
+    let batch_run_id = make_colliding_batch(RUN_ID_COLUMN, 1, "existing");
 
     let cases = vec![
         (
@@ -350,18 +264,7 @@ async fn dynamic_source_first_batch_metadata_collision_fails_before_sink_write_o
 #[tokio::test]
 async fn dynamic_source_later_batch_metadata_collision_fails_without_finishing_sink() {
     let valid_batch = make_batch(&[1], &[Some("alice")]);
-    let colliding_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new(RUN_ID_COLUMN, DataType::Utf8, false),
-    ]));
-    let colliding_batch = RecordBatch::try_new(
-        colliding_schema,
-        vec![
-            Arc::new(Int64Array::from(vec![2])),
-            Arc::new(StringArray::from(vec!["oops"])),
-        ],
-    )
-    .unwrap();
+    let colliding_batch = make_colliding_batch(RUN_ID_COLUMN, 2, "oops");
 
     let source = DynamicSource::new(vec![valid_batch, colliding_batch]);
     let (sink, sink_state) = FakeSink::new();
@@ -652,18 +555,7 @@ async fn dynamic_source_rejects_cursor_column_drift_on_subsequent_batch() {
 
 #[tokio::test]
 async fn dynamic_source_metadata_collision_takes_precedence_over_cursor_error_on_first_batch() {
-    let colliding_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new(RUN_ID_COLUMN, DataType::Utf8, false),
-    ]));
-    let colliding_batch = RecordBatch::try_new(
-        colliding_schema,
-        vec![
-            Arc::new(Int64Array::from(vec![1])),
-            Arc::new(StringArray::from(vec!["oops"])),
-        ],
-    )
-    .unwrap();
+    let colliding_batch = make_colliding_batch(RUN_ID_COLUMN, 1, "oops");
 
     let source = DynamicSource::new(vec![colliding_batch]);
     let (sink, sink_state) = FakeSink::new();
@@ -766,17 +658,6 @@ async fn dynamic_source_zero_batches_preserves_prior_cursor_value_and_updates_ti
     assert_eq!(store.get("dynamic_orders").await.unwrap(), Some(cursor));
 }
 
-#[derive(Debug)]
-struct TestSourceFailure(&'static str);
-
-impl std::fmt::Display for TestSourceFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for TestSourceFailure {}
-
 struct ImmediateFailingDynamicSource(&'static str);
 
 #[async_trait]
@@ -791,7 +672,7 @@ impl Source for ImmediateFailingDynamicSource {
 
     async fn extract(&self, _options: ExtractOptions) -> Result<RecordBatchStream> {
         Ok(Box::pin(stream::once(std::future::ready(Err(
-            Error::source(TestSourceFailure(self.0)),
+            Error::source(TestError(self.0)),
         )))))
     }
 }
@@ -831,4 +712,86 @@ async fn dynamic_source_error_after_zero_batches_skips_sink_finish_and_preserves
     assert!(sink_state.received.lock().unwrap().is_empty());
     assert!(!sink_state.finished.load(Ordering::SeqCst));
     assert_eq!(store.get("dynamic_orders").await.unwrap(), Some(prior));
+}
+
+#[tokio::test]
+async fn dynamic_source_with_extraction_metadata_and_cursor_column_decorates_and_tracks_cursor() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("state.json");
+    let b1 = make_batch(&[10, 5], &[Some("alice"), None]);
+    let b2 = make_batch(&[42, 7], &[Some("bob"), Some("carol")]);
+
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig {
+            enabled: true,
+            include_extracted_at: true,
+            include_run_id: true,
+            tags: BTreeMap::from([("env".to_string(), "staging".to_string())]),
+        },
+        state: StateConfig::enabled("dynamic_orders")
+            .with_cursor_column("id")
+            .with_file_path(&state_path),
+        ..Default::default()
+    };
+
+    let source = DynamicSource::new(vec![b1.clone(), b2.clone()]);
+    let (sink, sink_state) = FakeSink::new();
+
+    let summary = Pipeline::new(Box::new(source), Box::new(sink), config)
+        .run()
+        .await
+        .expect("dynamic-schema pipeline with metadata and cursor should succeed");
+
+    assert_eq!(summary.rows_transferred, 4);
+    assert_eq!(summary.batches_processed, 2);
+    assert!(sink_state.finished.load(Ordering::SeqCst));
+
+    {
+        let received = sink_state.received.lock().unwrap();
+        assert_eq!(received.len(), 2);
+
+        let expected_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new(
+                EXTRACTED_AT_COLUMN,
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new(RUN_ID_COLUMN, DataType::Utf8, false),
+            Field::new("env", DataType::Utf8, false),
+        ]));
+
+        let mut run_id = None;
+        for (batch, orig) in received.iter().zip([&b1, &b2]) {
+            assert_eq!(batch.schema(), expected_schema);
+            assert_eq!(batch.column(0).as_ref(), orig.column(0).as_ref());
+            assert_eq!(batch.column(1).as_ref(), orig.column(1).as_ref());
+
+            let id_col = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let env_col = batch
+                .column(4)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+
+            for row in 0..batch.num_rows() {
+                let rid = id_col.value(row);
+                assert_eq!(Uuid::parse_str(rid).unwrap().get_version_num(), 4);
+                assert_eq!(run_id.get_or_insert_with(|| rid.to_string()), rid);
+                assert_eq!(env_col.value(row), "staging");
+            }
+        }
+    }
+
+    let cursor = summary.cursor.expect("cursor should be committed");
+    assert_eq!(cursor.pipeline_id, "dynamic_orders");
+    assert_eq!(cursor.cursor_value, Some(json!(42)));
+
+    let store = FileStateStore::new(&state_path);
+    assert_eq!(store.get("dynamic_orders").await.unwrap(), Some(cursor));
 }

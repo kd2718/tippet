@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,6 +8,7 @@ use std::time::Duration;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use chrono::Utc;
+use common::{DropGuard, FakeSink, SinkState, TestError};
 use futures_util::stream;
 use serde_json::json;
 use tippet_core::{
@@ -52,41 +55,6 @@ impl Source for FakeSource {
             .store(options.batch_size, Ordering::SeqCst);
         let items: Vec<Result<RecordBatch>> = self.batches.iter().cloned().map(Ok).collect();
         Ok(Box::pin(stream::iter(items)))
-    }
-}
-
-#[derive(Default)]
-struct SinkState {
-    received: Mutex<Vec<RecordBatch>>,
-    finished: AtomicBool,
-}
-
-struct FakeSink {
-    state: Arc<SinkState>,
-}
-
-impl FakeSink {
-    fn new() -> (Self, Arc<SinkState>) {
-        let state = Arc::new(SinkState::default());
-        (
-            Self {
-                state: Arc::clone(&state),
-            },
-            state,
-        )
-    }
-}
-
-#[async_trait]
-impl Sink for FakeSink {
-    async fn write_batch(&mut self, batch: RecordBatch) -> Result<()> {
-        self.state.received.lock().unwrap().push(batch);
-        Ok(())
-    }
-
-    async fn finish(&mut self) -> Result<()> {
-        self.state.finished.store(true, Ordering::SeqCst);
-        Ok(())
     }
 }
 
@@ -299,17 +267,6 @@ async fn applies_backpressure_when_sink_is_slow() {
     assert!(finished.load(Ordering::SeqCst));
 }
 
-#[derive(Debug)]
-struct TestIoError(&'static str);
-
-impl std::fmt::Display for TestIoError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for TestIoError {}
-
 struct FailingSource {
     good_batches: Vec<RecordBatch>,
     error_message: &'static str,
@@ -324,7 +281,7 @@ impl Source for FailingSource {
     async fn extract(&self, _options: ExtractOptions) -> Result<RecordBatchStream> {
         let mut items: Vec<Result<RecordBatch>> =
             self.good_batches.iter().cloned().map(Ok).collect();
-        items.push(Err(Error::source(TestIoError(self.error_message))));
+        items.push(Err(Error::source(TestError(self.error_message))));
         Ok(Box::pin(stream::iter(items)))
     }
 }
@@ -354,14 +311,6 @@ async fn mid_stream_source_error_propagates_and_skips_sink_finish() {
         !sink_state.finished.load(Ordering::SeqCst),
         "Sink::finish() must not be called when Source fails mid-stream"
     );
-}
-
-struct DropGuard(Arc<AtomicBool>);
-
-impl Drop for DropGuard {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
 }
 
 struct StallingAfterNSource {
@@ -404,7 +353,7 @@ impl Sink for FailOnBatchSink {
     async fn write_batch(&mut self, _batch: RecordBatch) -> Result<()> {
         self.seen += 1;
         if self.seen == self.fail_on_batch {
-            return Err(Error::sink(TestIoError("disk full")));
+            return Err(Error::sink(TestError("disk full")));
         }
         Ok(())
     }
@@ -467,7 +416,7 @@ impl Sink for FailOnFinishSink {
     }
 
     async fn finish(&mut self) -> Result<()> {
-        Err(Error::sink(TestIoError("commit failed")))
+        Err(Error::sink(TestError("commit failed")))
     }
 }
 
