@@ -21,6 +21,16 @@ pub struct ExtractOptions {
 /// Read-side role of a `Connector` that extracts columnar data as Arrow `RecordBatch`es.
 #[async_trait]
 pub trait Source: Send + Sync {
+    /// Whether this `Source` can report its Arrow schema upfront via `schema()`
+    /// before `extract()` is called.
+    ///
+    /// Defaults to `true` for static-schema `Source`s. Dynamic-schema `Source`s
+    /// return `false` so `Pipeline` defers Extraction Metadata collision checks
+    /// and `Cursor` validation until the first received `RecordBatch`.
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     /// Discover the Arrow schema of the data to be extracted.
     async fn schema(&self) -> Result<SchemaRef>;
 

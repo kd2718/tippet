@@ -1,31 +1,20 @@
+mod common;
+
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::Utc;
+use common::{FakeSink, id_name_schema as source_schema, make_id_name_batch as make_batch};
 use futures_util::stream;
 use tippet_core::{
     EXTRACTED_AT_COLUMN, Error, ExtractOptions, ExtractionMetadataConfig, Pipeline, PipelineConfig,
-    RUN_ID_COLUMN, RecordBatchStream, Result, Sink, Source, async_trait,
+    RUN_ID_COLUMN, RecordBatchStream, Result, Source, async_trait,
 };
 use uuid::Uuid;
-
-fn source_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, true),
-    ]))
-}
-
-fn make_batch(ids: &[i64], names: &[Option<&str>]) -> RecordBatch {
-    let id_col = Int64Array::from(ids.to_vec());
-    let name_col = StringArray::from(names.to_vec());
-    RecordBatch::try_new(source_schema(), vec![Arc::new(id_col), Arc::new(name_col)])
-        .expect("valid test batch")
-}
 
 struct FakeSource {
     schema: SchemaRef,
@@ -63,41 +52,6 @@ impl Source for FakeSource {
         self.extract_called.store(true, Ordering::SeqCst);
         let items: Vec<Result<RecordBatch>> = self.batches.iter().cloned().map(Ok).collect();
         Ok(Box::pin(stream::iter(items)))
-    }
-}
-
-#[derive(Default)]
-struct SinkState {
-    received: Mutex<Vec<RecordBatch>>,
-    finished: AtomicBool,
-}
-
-struct FakeSink {
-    state: Arc<SinkState>,
-}
-
-impl FakeSink {
-    fn new() -> (Self, Arc<SinkState>) {
-        let state = Arc::new(SinkState::default());
-        (
-            Self {
-                state: Arc::clone(&state),
-            },
-            state,
-        )
-    }
-}
-
-#[async_trait]
-impl Sink for FakeSink {
-    async fn write_batch(&mut self, batch: RecordBatch) -> Result<()> {
-        self.state.received.lock().unwrap().push(batch);
-        Ok(())
-    }
-
-    async fn finish(&mut self) -> Result<()> {
-        self.state.finished.store(true, Ordering::SeqCst);
-        Ok(())
     }
 }
 
