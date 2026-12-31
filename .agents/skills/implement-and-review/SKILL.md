@@ -1,10 +1,10 @@
 ---
 name: implement-and-review
-description: "Implement a ticket or spec, review the diff, and fix findings—each phase in a fresh agent context."
+description: "Implement a ticket or spec, auto-fix minor review findings, run an independent post-fix review, and write a concise review artifact."
 disable-model-invocation: true
 ---
 
-Act strictly as a **thin coordinator**: gather pointers, launch the workflow, and report the outcome. Leave reading source files, writing code, and inspecting diffs to the fresh workflow agents.
+Act strictly as a **thin coordinator**: gather pointers, launch the workflow, save the review artifact, and report a brief status. Leave reading source files, writing code, and inspecting diffs to the fresh workflow agents.
 
 ## Steps
 
@@ -22,7 +22,7 @@ Act strictly as a **thin coordinator**: gather pointers, launch the workflow, an
 4. **Launch `run_workflow`.**
    Call `run_workflow` with:
    - `ScriptPath`: `<workspace-root>/.agents/skills/implement-and-review/scripts/pipeline.py` (absolute path)
-   - `Description`: `"Implement, review, and fix <short title>"`
+   - `Description`: `"Implement, review, fix, and verify <short title>"`
    - `Args`:
      ```json
      {
@@ -33,10 +33,7 @@ Act strictly as a **thin coordinator**: gather pointers, launch the workflow, an
      }
      ```
 
-5. **Report results.**
-   When the workflow finishes, present:
-   - the implementation summary and commits,
-   - both review reports under `## Standards` and `## Spec` verbatim (keep the axes separate—do not merge or rerank findings across axes), and
-   - the fixes applied (or note that the review was clean and fixing was skipped).
+5. **Write artifact and report results.**
+   Save the workflow's printed Markdown output verbatim as a user-facing artifact (`review-summary.md` in the conversation artifact directory, `UserFacing: true`, `RequestFeedback: false`, `Overwrite: true`), preserving all clickable `file:///` links and separated Standards / Spec axes. If artifacts are unavailable in the current host, output the summary directly.
 
-   If the branch has no pull request yet, remind or offer to open one per `AGENTS.md`.
+   In chat, keep the reply concise without repeating the artifact contents: point the user to `review-summary.md`, give a 1–2 line status (branch/commits, auto-fixed count, independent verification verdict, and count of items needing their decision), and ask whether they want to apply any proposed solutions or open a PR per `AGENTS.md`.
