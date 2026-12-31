@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import functools
 import inspect
-from typing import Any, overload
+from typing import Any, get_type_hints, overload
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,25 +31,37 @@ class Source:
         """Return an Arrow schema object (``__arrow_c_schema__``) or ``None``."""
         return None
 
-    schema._tippet_is_default_schema = True  # type: ignore[attr-defined]
-
     def extract(self, options: ExtractOptions) -> Iterator[Any]:
         """Yield Arrow PyCapsule-compatible batch/stream objects."""
         raise NotImplementedError("Subclasses of tippet.Source must implement extract().")
 
 
-def _accepts_options(fn: Callable[..., Any]) -> bool:
-    sig = inspect.signature(fn)
+def _is_extract_options_annotation(
+    fn: Callable[..., Any],
+    param: inspect.Parameter,
+) -> bool:
+    if param.annotation is ExtractOptions:
+        return True
+    if param.annotation is inspect.Parameter.empty:
+        return False
+    try:
+        hints = get_type_hints(fn)
+    except (NameError, TypeError, AttributeError, ValueError):
+        return False
+    return hints.get(param.name) is ExtractOptions
+
+
+def _accepts_options(fn: Callable[..., Any], sig: inspect.Signature) -> bool:
     params = list(sig.parameters.values())
     if not params:
         return False
     first = params[0]
-    if first.kind in (
+    if first.kind not in (
         inspect.Parameter.POSITIONAL_ONLY,
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
     ):
-        return first.name == "options" or len(params) == 1
-    return False
+        return False
+    return first.name == "options" or _is_extract_options_annotation(fn, first)
 
 
 def _resolve_schema(schema: Any | None) -> Any | None:
@@ -102,7 +114,10 @@ class _DecoratedSource(Source):
         self._fn = fn
         self._schema = schema
         self._sig = inspect.signature(fn)
-        self._takes_options = _accepts_options(fn)
+        self._takes_options = _accepts_options(fn, self._sig)
+        self._options_param_name = (
+            next(iter(self._sig.parameters)) if self._takes_options else None
+        )
         functools.update_wrapper(self, fn)
 
     def schema(self) -> Any | None:
@@ -114,9 +129,11 @@ class _DecoratedSource(Source):
         return self._fn()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Source:
-        params = list(self._sig.parameters.values())
         pass_options = False
-        if params and params[0].name == "options" and "options" not in kwargs:
+        if (
+            self._options_param_name is not None
+            and self._options_param_name not in kwargs
+        ):
             try:
                 self._sig.bind(None, *args, **kwargs)
                 pass_options = True
@@ -151,6 +168,9 @@ def source(
     """Decorator turning a synchronous function/generator into a Tippet **Source**.
 
     Supports both ``@tippet.source`` and ``@tippet.source(schema=...)``.
+    A first positional parameter named ``options`` or annotated as
+    :class:`ExtractOptions` receives the extraction options automatically in
+    both bare and called forms.
     """
     if fn is not None:
         return _DecoratedSource(fn, schema=schema)

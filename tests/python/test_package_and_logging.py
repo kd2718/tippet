@@ -1,4 +1,6 @@
 import importlib.metadata
+import json
+import os
 import subprocess
 import sys
 
@@ -45,3 +47,70 @@ def test_configure_logging_is_idempotent_and_validates_args() -> None:
 
     with pytest.raises(tippet.ConfigError):
         tippet.configure_logging(level="[invalid-filter", format="text")
+
+
+def test_configure_logging_switches_format_after_initial_setup(tmp_path) -> None:
+    script = f"""
+import json
+import pyarrow as pa
+import tippet
+
+@tippet.source
+def src():
+    yield pa.record_batch({{"a": [1]}})
+
+tippet.configure_logging(level="info", format="text")
+tippet.Pipeline(src, tippet.ParquetSink({str(tmp_path / 'one.parquet')!r})).run()
+
+tippet.configure_logging(level="info", format="json")
+tippet.Pipeline(src, tippet.ParquetSink({str(tmp_path / 'two.parquet')!r})).run()
+
+tippet.configure_logging(level="info", format="text")
+tippet.Pipeline(src, tippet.ParquetSink({str(tmp_path / 'three.parquet')!r})).run()
+"""
+    env = {k: v for k, v in os.environ.items() if k != "TIPPET_LOG"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert len(lines) == 3
+
+    assert not lines[0].lstrip().startswith("{")
+    assert "pipeline succeeded" in lines[0]
+
+    parsed = json.loads(lines[1])
+    assert parsed["fields"]["message"] == "pipeline succeeded"
+
+    assert not lines[2].lstrip().startswith("{")
+    assert "pipeline succeeded" in lines[2]
+
+
+def test_configure_logging_switches_format_after_tippet_log_env_init(tmp_path) -> None:
+    script = f"""
+import pyarrow as pa
+import tippet
+
+@tippet.source
+def src():
+    yield pa.record_batch({{"a": [1]}})
+
+tippet.configure_logging(level="info", format="json")
+tippet.Pipeline(src, tippet.ParquetSink({str(tmp_path / 'env_json.parquet')!r})).run()
+"""
+    env = dict(os.environ)
+    env["TIPPET_LOG"] = "info"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert len(lines) >= 1
+    parsed = json.loads(lines[-1])
+    assert parsed["fields"]["message"] == "pipeline succeeded"

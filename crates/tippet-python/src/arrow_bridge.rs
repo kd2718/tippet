@@ -100,6 +100,8 @@ pub fn import_arrow_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ImportedArrow> {
             (schema, array)
         };
 
+        // SAFETY: `ffi_array` and `ffi_schema` originated from the validated matching
+        // `__arrow_c_array__` PyCapsule pair extracted above and have exclusive Rust ownership.
         let array_data = unsafe { from_ffi(ffi_array, &ffi_schema) }.map_err(|err| {
             PyTypeError::new_err(format!(
                 "failed to import Arrow array from {}: {err}",

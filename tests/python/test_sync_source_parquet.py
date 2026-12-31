@@ -6,6 +6,7 @@ import sys
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 import tippet
 
 
@@ -168,6 +169,95 @@ def test_decorated_source_with_options_called_zero_args(tmp_path: Path) -> None:
     summary = tippet.Pipeline(with_opts(), tippet.ParquetSink(out), batch_size=7).run()
     assert seen == [7]
     assert summary.rows_transferred == 1
+
+
+def test_decorated_source_options_injection_consistent_between_bare_and_called(
+    tmp_path: Path,
+) -> None:
+    seen_annotated: list[int] = []
+
+    @tippet.source
+    def with_opts_annotated(opts: tippet.ExtractOptions):
+        seen_annotated.append(opts.batch_size)
+        yield pa.record_batch({"a": [1]})
+
+    out_bare = tmp_path / "annotated_bare.parquet"
+    out_called = tmp_path / "annotated_called.parquet"
+    assert (
+        tippet.Pipeline(
+            with_opts_annotated, tippet.ParquetSink(out_bare), batch_size=5
+        )
+        .run()
+        .rows_transferred
+        == 1
+    )
+    assert (
+        tippet.Pipeline(
+            with_opts_annotated(), tippet.ParquetSink(out_called), batch_size=9
+        )
+        .run()
+        .rows_transferred
+        == 1
+    )
+    assert seen_annotated == [5, 9]
+
+    seen_with_arg: list[tuple[int, int]] = []
+
+    @tippet.source
+    def with_opts_and_arg(opts: tippet.ExtractOptions, count: int):
+        seen_with_arg.append((opts.batch_size, count))
+        yield pa.record_batch({"a": list(range(count))})
+
+    out_with_arg = tmp_path / "annotated_with_arg.parquet"
+    assert (
+        tippet.Pipeline(
+            with_opts_and_arg(3), tippet.ParquetSink(out_with_arg), batch_size=11
+        )
+        .run()
+        .rows_transferred
+        == 3
+    )
+    assert seen_with_arg == [(11, 3)]
+
+    @tippet.source
+    def parameterized_source(table: str):
+        assert isinstance(table, str)
+        yield pa.record_batch({"t": [table]})
+
+    out_bad = tmp_path / "param_bare.parquet"
+    with pytest.raises(TypeError, match="missing 1 required positional argument: 'table'"):
+        tippet.Pipeline(parameterized_source, tippet.ParquetSink(out_bad)).run()
+
+
+def test_callable_arrow_schema_attribute_is_not_invoked(tmp_path: Path) -> None:
+    inner_schema = pa.schema([("id", pa.int64())])
+
+    class CallableSchemaObject:
+        def __init__(self) -> None:
+            self.called = False
+
+        def __call__(self):
+            self.called = True
+            raise AssertionError("callable __arrow_c_schema__ object must not be called")
+
+        def __arrow_c_schema__(self):
+            return inner_schema.__arrow_c_schema__()
+
+    schema_obj = CallableSchemaObject()
+
+    class CallableSchemaAttrSource:
+        schema = schema_obj
+
+        def extract(self, options: tippet.ExtractOptions):
+            yield pa.record_batch({"id": [1, 2]}, schema=inner_schema)
+
+    out = tmp_path / "callable_schema.parquet"
+    pipeline = tippet.Pipeline(CallableSchemaAttrSource(), tippet.ParquetSink(out))
+    assert pipeline.validate() == 1
+    assert not schema_obj.called
+    summary = pipeline.run()
+    assert summary.rows_transferred == 2
+    assert not schema_obj.called
 
 
 def test_duck_typed_source_without_base_class(tmp_path: Path) -> None:

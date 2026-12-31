@@ -18,26 +18,24 @@ create_exception!(tippet, SchemaError, TippetError);
 /// async Rust boundaries and be re-raised in Python with its exact original type
 /// and message intact.
 pub struct PythonSourceError {
-    err: Mutex<Option<PyErr>>,
+    err: Mutex<PyErr>,
     summary: String,
 }
 
 impl PythonSourceError {
-    pub fn new(py: Python<'_>, err: PyErr) -> Self {
+    pub fn new(err: PyErr) -> Self {
         let summary = err.to_string();
-        let _ = py;
         Self {
-            err: Mutex::new(Some(err)),
+            err: Mutex::new(err),
             summary,
         }
     }
 
-    pub fn take(&self, py: Python<'_>) -> Option<PyErr> {
+    pub fn clone_py_err(&self, py: Python<'_>) -> PyErr {
         self.err
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|err| err.clone_ref(py))
+            .clone_ref(py)
     }
 }
 
@@ -68,10 +66,8 @@ pub fn core_err_to_py_err(py: Python<'_>, err: CoreError) -> PyErr {
         CoreError::Sink(_) => SinkError::new_err(err.to_string()),
         CoreError::StateStore(_) => StateStoreError::new_err(err.to_string()),
         CoreError::Source(inner) => {
-            if let Some(py_src_err) = inner.downcast_ref::<PythonSourceError>()
-                && let Some(py_err) = py_src_err.take(py)
-            {
-                return py_err;
+            if let Some(py_src_err) = inner.downcast_ref::<PythonSourceError>() {
+                return py_src_err.clone_py_err(py);
             }
             SourceError::new_err(format!("source error: {inner}"))
         }

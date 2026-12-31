@@ -4,6 +4,8 @@ use arrow_schema::SchemaRef;
 use futures_util::stream;
 use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyDict;
 use tippet_core::{Error as CoreError, ExtractOptions, RecordBatchStream, Result, Source, async_trait};
 use tokio::sync::mpsc;
 
@@ -39,24 +41,33 @@ impl PySourceAdapter {
     }
 }
 
+static DEFAULT_SOURCE_SCHEMA: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static EXTRACT_OPTIONS_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+fn is_default_source_schema(py: Python<'_>, schema_attr: &Bound<'_, PyAny>) -> bool {
+    let Ok(func) = schema_attr.getattr("__func__") else {
+        return false;
+    };
+    let Ok(default_schema) = DEFAULT_SOURCE_SCHEMA.get_or_try_init(py, || {
+        let mod_source = py.import("tippet.source")?;
+        let source_cls = mod_source.getattr("Source")?;
+        Ok::<_, PyErr>(source_cls.getattr("schema")?.unbind())
+    }) else {
+        return false;
+    };
+    func.is(default_schema.bind(py))
+}
+
 fn resolve_static_schema(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<Option<SchemaRef>> {
     if !source.hasattr("schema")? {
         return Ok(None);
     }
     let schema_attr = source.getattr("schema")?;
-    if schema_attr.is_none() {
-        return Ok(None);
-    }
-    if schema_attr
-        .getattr("_tippet_is_default_schema")
-        .ok()
-        .and_then(|v| v.extract::<bool>().ok())
-        .unwrap_or(false)
-    {
+    if schema_attr.is_none() || is_default_source_schema(py, &schema_attr) {
         return Ok(None);
     }
 
-    let result = if schema_attr.is_callable() {
+    let result = if schema_attr.is_callable() && !schema_attr.hasattr("__arrow_c_schema__")? {
         schema_attr.call0()?
     } else {
         schema_attr
@@ -66,18 +77,22 @@ fn resolve_static_schema(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<
         return Ok(None);
     }
 
-    let _ = py;
     import_schema_from_py(&result).map(Some)
 }
 
-fn wrap_py_err(py: Python<'_>, err: PyErr) -> CoreError {
-    CoreError::source(PythonSourceError::new(py, err))
+fn wrap_py_err(err: PyErr) -> CoreError {
+    CoreError::source(PythonSourceError::new(err))
 }
 
 fn build_py_extract_options(py: Python<'_>, options: &ExtractOptions) -> PyResult<Py<PyAny>> {
-    let mod_source = py.import("tippet.source")?;
-    let cls = mod_source.getattr("ExtractOptions")?;
-    let obj = cls.call1((options.batch_size, py.None()))?;
+    let cls = EXTRACT_OPTIONS_CLS.get_or_try_init(py, || {
+        let mod_source = py.import("tippet.source")?;
+        Ok::<_, PyErr>(mod_source.getattr("ExtractOptions")?.unbind())
+    })?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("batch_size", options.batch_size)?;
+    kwargs.set_item("cursor", py.None())?;
+    let obj = cls.bind(py).call((), Some(&kwargs))?;
     Ok(obj.unbind())
 }
 
@@ -86,12 +101,12 @@ fn call_extract_iter(
     source_obj: &Py<PyAny>,
     options: &ExtractOptions,
 ) -> std::result::Result<Py<PyAny>, CoreError> {
-    let py_options = build_py_extract_options(py, options).map_err(|e| wrap_py_err(py, e))?;
+    let py_options = build_py_extract_options(py, options).map_err(wrap_py_err)?;
     let source_bound = source_obj.bind(py);
     let iterable = source_bound
         .call_method1("extract", (py_options,))
-        .map_err(|e| wrap_py_err(py, e))?;
-    let iter = iterable.try_iter().map_err(|e| wrap_py_err(py, e))?;
+        .map_err(wrap_py_err)?;
+    let iter = iterable.try_iter().map_err(wrap_py_err)?;
     Ok(iter.into_any().unbind())
 }
 
@@ -106,13 +121,13 @@ fn pull_next_item(py: Python<'_>, iter_obj: &Py<PyAny>) -> std::result::Result<N
     let item = match iter.call_method0("__next__") {
         Ok(val) => val,
         Err(err) if err.is_instance_of::<PyStopIteration>(py) => return Ok(NextItem::Done),
-        Err(err) => return Err(wrap_py_err(py, err)),
+        Err(err) => return Err(wrap_py_err(err)),
     };
 
     match import_arrow_from_py(&item) {
         Ok(ImportedArrow::Batch(batch)) => Ok(NextItem::Batch(batch)),
         Ok(ImportedArrow::Stream(reader)) => Ok(NextItem::Stream(reader)),
-        Err(err) => Err(wrap_py_err(py, err)),
+        Err(err) => Err(wrap_py_err(err)),
     }
 }
 
