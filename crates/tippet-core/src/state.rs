@@ -189,13 +189,22 @@ impl StateConfig {
     /// Validate `cursor_column` against `schema` when state tracking is active
     /// and a `cursor_column` is configured.
     pub fn check_schema(&self, schema: &Schema) -> Result<()> {
-        if !self.is_active() {
-            return Ok(());
+        if let Some(cursor_column) = self.active_cursor_column()? {
+            validate_cursor_column(cursor_column, schema)?;
         }
-        let Some(cursor_column) = self.cursor_column.as_deref() else {
-            return Ok(());
-        };
-        validate_cursor_column(cursor_column, schema)
+        Ok(())
+    }
+
+    fn active_cursor_column(&self) -> Result<Option<&str>> {
+        if !self.is_active() {
+            return Ok(None);
+        }
+        match self.cursor_column.as_deref() {
+            Some(col) if col.trim().is_empty() => Err(Error::config(
+                "state.cursor_column must not be empty when specified",
+            )),
+            other => Ok(other),
+        }
     }
 
     /// Validate active state configuration and return its borrowed parameters.
@@ -213,15 +222,7 @@ impl StateConfig {
             }
         };
 
-        let cursor_column = match self.cursor_column.as_deref() {
-            Some(col) if col.trim().is_empty() => {
-                return Err(Error::config(
-                    "state.cursor_column must not be empty when specified",
-                ));
-            }
-            Some(col) => Some(col),
-            None => None,
-        };
+        let cursor_column = self.active_cursor_column()?;
 
         Ok(Some(ActiveStateConfig {
             pipeline_id,

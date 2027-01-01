@@ -293,4 +293,14 @@ fn state_config_check_schema_validates_active_cursor_column() {
             .check_schema(&schema),
         Err(Error::Config(_))
     ));
+
+    // Active config with blank cursor_column fails with the config validation message.
+    let blank_err = StateConfig::enabled("orders")
+        .with_cursor_column("   ")
+        .check_schema(&schema)
+        .expect_err("blank cursor_column should fail");
+    assert!(
+        matches!(blank_err, Error::Config(ref msg) if msg.contains("state.cursor_column must not be empty when specified")),
+        "unexpected error: {blank_err:?}"
+    );
 }
