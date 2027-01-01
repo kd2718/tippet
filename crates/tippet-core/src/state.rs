@@ -173,7 +173,7 @@ impl StateConfig {
     }
 
     /// Validate active state configuration and return `(pipeline_id, cursor_column)`.
-    pub(crate) fn validate_active(&self) -> Result<Option<(String, Option<String>)>> {
+    pub fn validate_active(&self) -> Result<Option<(String, Option<String>)>> {
         if !self.is_active() {
             return Ok(None);
         }

@@ -13,7 +13,7 @@ use tokio::runtime::Runtime;
 use crate::error::core_err_to_py_err;
 use crate::parquet::PyParquetSink;
 use crate::source::PySourceAdapter;
-use crate::state::{PyCursor, PyFileStateStore, PyStateConfig, validate_state_config};
+use crate::state::{PyCursor, PyFileStateStore, PyStateConfig};
 
 pub(crate) fn runtime() -> PyResult<&'static Runtime> {
     static RT: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
@@ -152,7 +152,7 @@ impl PyPipeline {
     /// Returns the number of source columns when a static schema is available,
     /// or `None` for dynamic-schema sources.
     fn validate(&self, py: Python<'_>) -> PyResult<Option<usize>> {
-        let state_info = self.validate_static_config(py)?;
+        let cursor_column = self.validate_static_config(py)?;
         let source_bound = self.source.bind(py);
         let adapter = PySourceAdapter::prepare(py, source_bound)?;
 
@@ -161,7 +161,7 @@ impl PyPipeline {
                 .extraction_metadata
                 .check_schema(schema.as_ref())
                 .map_err(|err| core_err_to_py_err(py, err))?;
-            if let Some((_, Some(cursor_column))) = state_info {
+            if let Some(cursor_column) = cursor_column {
                 validate_cursor_column(&cursor_column, schema.as_ref())
                     .map_err(|err| core_err_to_py_err(py, err))?;
             }
@@ -231,7 +231,7 @@ impl PyPipeline {
 }
 
 impl PyPipeline {
-    fn validate_static_config(&self, py: Python<'_>) -> PyResult<Option<(String, Option<String>)>> {
+    fn validate_static_config(&self, py: Python<'_>) -> PyResult<Option<String>> {
         if self.config.batch_size == 0 {
             return Err(core_err_to_py_err(
                 py,
@@ -248,12 +248,17 @@ impl PyPipeline {
             .extraction_metadata
             .validate()
             .map_err(|err| core_err_to_py_err(py, err))?;
-        let state_info = validate_state_config(py, &self.config.state)?;
+        let cursor_column = self
+            .config
+            .state
+            .validate_active()
+            .map_err(|err| core_err_to_py_err(py, err))?
+            .and_then(|(_, col)| col);
         self.sink
             .config
             .validate()
             .map_err(|err| core_err_to_py_err(py, err))?;
-        Ok(state_info)
+        Ok(cursor_column)
     }
 }
 

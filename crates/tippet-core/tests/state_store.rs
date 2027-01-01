@@ -206,3 +206,52 @@ fn state_config_serializes_clean_backend_tag() {
         }
     );
 }
+
+#[test]
+fn state_config_validate_active_checks_enabled_configs() {
+    let inactive_configs = [
+        StateConfig::default(),
+        StateConfig::none(),
+        StateConfig {
+            enabled: true,
+            pipeline_id: Some("   ".to_string()),
+            cursor_column: Some("".to_string()),
+            backend: StateBackend::None,
+        },
+    ];
+    for cfg in inactive_configs {
+        assert_eq!(cfg.validate_active().unwrap(), None);
+    }
+
+    let missing_id = StateConfig {
+        enabled: true,
+        pipeline_id: None,
+        cursor_column: None,
+        backend: StateBackend::default(),
+    };
+    assert!(matches!(
+        missing_id.validate_active(),
+        Err(Error::Config(_))
+    ));
+
+    let blank_id = StateConfig::enabled("   ");
+    assert!(matches!(blank_id.validate_active(), Err(Error::Config(_))));
+
+    let blank_cursor = StateConfig::enabled("orders").with_cursor_column("   ");
+    assert!(matches!(
+        blank_cursor.validate_active(),
+        Err(Error::Config(_))
+    ));
+
+    assert_eq!(
+        StateConfig::enabled("orders").validate_active().unwrap(),
+        Some(("orders".to_string(), None))
+    );
+    assert_eq!(
+        StateConfig::enabled("orders")
+            .with_cursor_column("updated_at")
+            .validate_active()
+            .unwrap(),
+        Some(("orders".to_string(), Some("updated_at".to_string())))
+    );
+}

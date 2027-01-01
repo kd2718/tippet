@@ -8,8 +8,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList};
 use serde_json::Value as JsonValue;
 use tippet_core::{
-    Cursor, DEFAULT_STATE_FILE_PATH, Error as CoreError, FileStateStore, StateBackend, StateConfig,
-    StateStore,
+    Cursor, DEFAULT_STATE_FILE_PATH, FileStateStore, StateBackend, StateConfig, StateStore,
 };
 
 use crate::error::{ConfigError, core_err_to_py_err};
@@ -171,7 +170,9 @@ impl PyStateConfig {
             cursor_column,
             backend,
         };
-        validate_state_config(py, &config)?;
+        config
+            .validate_active()
+            .map_err(|err| core_err_to_py_err(py, err))?;
         Ok(Self { config })
     }
 
@@ -207,40 +208,6 @@ impl PyStateConfig {
             self.backend()
         )
     }
-}
-
-pub(crate) fn validate_state_config(
-    py: Python<'_>,
-    config: &StateConfig,
-) -> PyResult<Option<(String, Option<String>)>> {
-    if !config.is_active() {
-        return Ok(None);
-    }
-
-    let pipeline_id = match config.pipeline_id.as_deref() {
-        Some(id) if !id.trim().is_empty() => id.to_string(),
-        _ => {
-            return Err(core_err_to_py_err(
-                py,
-                CoreError::config(
-                    "state.pipeline_id must be set and non-empty when state tracking is enabled",
-                ),
-            ));
-        }
-    };
-
-    let cursor_column = match config.cursor_column.as_deref() {
-        Some(col) if col.trim().is_empty() => {
-            return Err(core_err_to_py_err(
-                py,
-                CoreError::config("state.cursor_column must not be empty when specified"),
-            ));
-        }
-        Some(col) => Some(col.to_string()),
-        None => None,
-    };
-
-    Ok(Some((pipeline_id, cursor_column)))
 }
 
 /// Local JSON file **State Store** backend with atomic read/write updates.
