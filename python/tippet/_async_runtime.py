@@ -98,8 +98,10 @@ class _AsyncSourceDriver:
         except StopAsyncIteration:
             self._closed = True
             completer.set_done()
-        except asyncio.CancelledError:
-            raise
+        except asyncio.CancelledError as exc:
+            if self._closed:
+                raise
+            completer.set_error(exc)
         except BaseException as exc:
             completer.set_error(exc)
         else:

@@ -258,10 +258,6 @@ fn pull_next_item(py: Python<'_>, iter_obj: &Py<PyAny>) -> std::result::Result<N
         Err(err) => return Err(wrap_py_err(err)),
     };
 
-    import_item(item)
-}
-
-fn import_item(item: Bound<'_, PyAny>) -> std::result::Result<NextItem, CoreError> {
     match import_arrow_from_py(&item) {
         Ok(ImportedArrow::Batch(batch)) => Ok(NextItem::Batch(batch)),
         Ok(ImportedArrow::Stream(reader)) => Ok(NextItem::Stream(reader)),
@@ -335,16 +331,13 @@ async fn poll_async_next(state: &mut AsyncStreamState) -> Option<Result<RecordBa
 
         match rx.await {
             Ok(AsyncOutcome::Item(py_item)) => {
-                let imported = Python::attach(|py| import_item(py_item.into_bound(py)));
+                let imported = Python::attach(|py| {
+                    import_arrow_from_py(&py_item.into_bound(py)).map_err(wrap_py_err)
+                });
                 match imported {
-                    Ok(NextItem::Batch(batch)) => return Some(Ok(batch)),
-                    Ok(NextItem::Stream(reader)) => {
+                    Ok(ImportedArrow::Batch(batch)) => return Some(Ok(batch)),
+                    Ok(ImportedArrow::Stream(reader)) => {
                         state.active_stream = Some(reader);
-                    }
-                    Ok(NextItem::Done) => {
-                        state.done = true;
-                        state.cleanup.mark_exhausted();
-                        return None;
                     }
                     Err(err) => {
                         state.done = true;
@@ -363,7 +356,9 @@ async fn poll_async_next(state: &mut AsyncStreamState) -> Option<Result<RecordBa
             }
             Err(_) => {
                 state.done = true;
-                return None;
+                return Some(Err(CoreError::source(std::io::Error::other(
+                    "async source task terminated unexpectedly without producing a result",
+                ))));
             }
         }
     }

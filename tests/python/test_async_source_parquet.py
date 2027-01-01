@@ -338,6 +338,35 @@ def test_async_source_exception_propagates_untouched_and_cleans_staging(
     assert _pending_background_tasks(bg_loop) == []
 
 
+def test_async_source_cancelled_error_propagates_untouched_and_cleans_staging(
+    tmp_path: Path,
+) -> None:
+    finally_ran = False
+    bg_loop: asyncio.AbstractEventLoop | None = None
+
+    @tippet.source
+    async def cancelling_async_source():
+        nonlocal finally_ran, bg_loop
+        bg_loop = asyncio.get_running_loop()
+        try:
+            await asyncio.sleep(0)
+            yield pa.record_batch({"id": pa.array([1, 2], type=pa.int64())})
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError("inner async operation cancelled")
+        finally:
+            finally_ran = True
+
+    out_file = tmp_path / "async_cancelled.parquet"
+    with pytest.raises(asyncio.CancelledError, match="inner async operation cancelled"):
+        tippet.Pipeline(cancelling_async_source, tippet.ParquetSink(out_file)).run()
+
+    assert finally_ran is True
+    assert not out_file.exists()
+    assert list(tmp_path.glob(".tippet-tmp-*")) == []
+    assert bg_loop is not None
+    assert _pending_background_tasks(bg_loop) == []
+
+
 def test_async_source_non_arrow_yield_closes_generator_and_cleans_staging(
     tmp_path: Path,
 ) -> None:
