@@ -29,7 +29,7 @@ fn parse_write_mode(value: &str) -> PyResult<WriteMode> {
     }
 }
 
-fn extract_path(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
+pub(crate) fn extract_path(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
     let fspath = py.import("os")?.getattr("fspath")?.call1((path,))?;
     let path_str: String = fspath.extract()?;
     Ok(PathBuf::from(path_str))

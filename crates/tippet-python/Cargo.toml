@@ -11,8 +11,10 @@ crate-type = ["cdylib"]
 [dependencies]
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-schema = { workspace = true, features = ["ffi"] }
+chrono.workspace = true
 futures-util.workspace = true
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
+serde_json.workspace = true
 tippet-core = { path = "../tippet-core" }
 tippet-parquet = { path = "../tippet-parquet" }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
