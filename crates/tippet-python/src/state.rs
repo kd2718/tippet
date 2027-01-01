@@ -171,9 +171,7 @@ impl PyStateConfig {
             cursor_column,
             backend,
         };
-        if config.is_active() {
-            validate_state_config(py, &config)?;
-        }
+        validate_state_config(py, &config)?;
         Ok(Self { config })
     }
 
@@ -264,7 +262,15 @@ impl PyFileStateStore {
     #[pyo3(signature = (path=None))]
     fn new(py: Python<'_>, path: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let path_buf = match path {
-            Some(p) => extract_path(py, p)?,
+            Some(p) => {
+                let p = extract_path(py, p)?;
+                if p.to_str().is_some_and(|s| s.trim().is_empty()) {
+                    return Err(ConfigError::new_err(
+                        "FileStateStore path must not be empty or whitespace-only",
+                    ));
+                }
+                p
+            }
             None => PathBuf::from(DEFAULT_STATE_FILE_PATH),
         };
         Ok(Self {

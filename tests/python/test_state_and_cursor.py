@@ -138,6 +138,12 @@ def test_invalid_state_config_raises_config_error() -> None:
         tippet.StateConfig(pipeline_id="orders", backend="redis")
 
 
+@pytest.mark.parametrize("bad_path", ["", "   ", "\t\n", Path("   ")])
+def test_invalid_file_state_store_path_raises_config_error(bad_path: str | Path) -> None:
+    with pytest.raises(tippet.ConfigError):
+        tippet.FileStateStore(bad_path)
+
+
 def test_cursor_monotonicity_empty_run_and_all_null_batches(tmp_path: Path) -> None:
     state_path = tmp_path / "state.json"
     store = tippet.FileStateStore(state_path)
