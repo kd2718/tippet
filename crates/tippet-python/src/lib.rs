@@ -5,6 +5,7 @@ mod logging;
 mod parquet;
 mod pipeline;
 mod source;
+mod state;
 
 use pyo3::prelude::*;
 
@@ -14,6 +15,7 @@ fn _tippet(m: &Bound<'_, PyModule>) -> PyResult<()> {
     logging::register(m)?;
     parquet::register(m)?;
     pipeline::register(m)?;
+    state::register(m)?;
     logging::maybe_init_from_env();
     Ok(())
 }

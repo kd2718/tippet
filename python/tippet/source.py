@@ -6,7 +6,10 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 import functools
 import inspect
-from typing import Any, get_type_hints, overload
+from typing import TYPE_CHECKING, Any, get_type_hints, overload
+
+if TYPE_CHECKING:
+    from tippet._tippet import Cursor
 
 SourceStream = Iterator[Any] | AsyncIterator[Any]
 
@@ -16,7 +19,7 @@ class ExtractOptions:
     """Parameters passed to a custom Source's ``extract`` method."""
 
     batch_size: int
-    cursor: Any | None = None
+    cursor: Cursor | None = None
 
 
 class Source:

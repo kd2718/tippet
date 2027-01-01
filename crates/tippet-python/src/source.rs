@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use crate::arrow_bridge::{ImportedArrow, import_arrow_from_py, import_schema_from_py};
 use crate::async_source::{AsyncCleanupHandle, async_driver_stream};
 use crate::error::PythonSourceError;
+use crate::state::PyCursor;
 
 /// Wraps a synchronous or asynchronous Python **Source** object as a `tippet_core::Source`.
 pub struct PySourceAdapter {
@@ -99,7 +100,13 @@ fn build_py_extract_options(py: Python<'_>, options: &ExtractOptions) -> PyResul
     })?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("batch_size", options.batch_size)?;
-    kwargs.set_item("cursor", py.None())?;
+    match &options.cursor {
+        Some(cursor) => {
+            let py_cursor = Py::new(py, PyCursor::from_core(cursor.clone()))?;
+            kwargs.set_item("cursor", py_cursor)?;
+        }
+        None => kwargs.set_item("cursor", py.None())?,
+    }
     let obj = cls.bind(py).call((), Some(&kwargs))?;
     Ok(obj.unbind())
 }

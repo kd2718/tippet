@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use pyo3::prelude::*;
 use tippet_core::{
     DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, Error as CoreError, ExtractionMetadataConfig,
-    Pipeline as CorePipeline, PipelineConfig,
+    Pipeline as CorePipeline, PipelineConfig, StateStore,
 };
 use tippet_parquet::ParquetSink;
 use tokio::runtime::Runtime;
@@ -13,8 +13,9 @@ use tokio::runtime::Runtime;
 use crate::error::core_err_to_py_err;
 use crate::parquet::PyParquetSink;
 use crate::source::PySourceAdapter;
+use crate::state::{PyCursor, PyFileStateStore, PyStateConfig};
 
-fn runtime() -> PyResult<&'static Runtime> {
+pub(crate) fn runtime() -> PyResult<&'static Runtime> {
     static RT: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
     match RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -78,18 +79,21 @@ pub struct PyRunSummary {
     pub bytes_written: u64,
     #[pyo3(get)]
     pub elapsed_seconds: f64,
+    #[pyo3(get)]
+    pub cursor: Option<PyCursor>,
 }
 
 #[pymethods]
 impl PyRunSummary {
     fn __repr__(&self) -> String {
         format!(
-            "RunSummary(rows_transferred={}, batches_processed={}, files_written={}, bytes_written={}, elapsed_seconds={:.6})",
+            "RunSummary(rows_transferred={}, batches_processed={}, files_written={}, bytes_written={}, elapsed_seconds={:.6}, cursor={:?})",
             self.rows_transferred,
             self.batches_processed,
             self.files_written,
             self.bytes_written,
-            self.elapsed_seconds
+            self.elapsed_seconds,
+            self.cursor
         )
     }
 }
@@ -100,6 +104,7 @@ pub struct PyPipeline {
     source: Py<PyAny>,
     sink: PyParquetSink,
     config: PipelineConfig,
+    state_store: Option<Arc<dyn StateStore>>,
 }
 
 #[pymethods]
@@ -112,13 +117,18 @@ impl PyPipeline {
         batch_size=DEFAULT_BATCH_SIZE,
         buffer_size=DEFAULT_BUFFER_SIZE,
         extraction_metadata=None,
+        state=None,
+        state_store=None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         source: Py<PyAny>,
         sink: &PyParquetSink,
         batch_size: usize,
         buffer_size: usize,
         extraction_metadata: Option<&PyExtractionMetadata>,
+        state: Option<&PyStateConfig>,
+        state_store: Option<&PyFileStateStore>,
     ) -> Self {
         let config = PipelineConfig {
             batch_size,
@@ -126,12 +136,13 @@ impl PyPipeline {
             extraction_metadata: extraction_metadata
                 .map(|m| m.config.clone())
                 .unwrap_or_default(),
-            state: tippet_core::StateConfig::default(),
+            state: state.map(|s| s.config.clone()).unwrap_or_default(),
         };
         Self {
             source,
             sink: sink.clone(),
             config,
+            state_store: state_store.map(PyFileStateStore::as_state_store),
         }
     }
 
@@ -148,6 +159,10 @@ impl PyPipeline {
         if let Some(schema) = adapter.static_schema() {
             self.config
                 .extraction_metadata
+                .check_schema(schema.as_ref())
+                .map_err(|err| core_err_to_py_err(py, err))?;
+            self.config
+                .state
                 .check_schema(schema.as_ref())
                 .map_err(|err| core_err_to_py_err(py, err))?;
             Ok(Some(schema.fields().len()))
@@ -168,10 +183,14 @@ impl PyPipeline {
             .map_err(|err| core_err_to_py_err(py, err))?;
         let stats_handle = sink.stats_handle();
         let config = self.config.clone();
+        let state_store = self.state_store.clone();
         let rt = runtime()?;
 
         let result = py.detach(move || {
-            let pipeline = CorePipeline::new(Box::new(adapter), Box::new(sink), config);
+            let mut pipeline = CorePipeline::new(Box::new(adapter), Box::new(sink), config);
+            if let Some(store) = state_store {
+                pipeline = pipeline.with_state_store(store);
+            }
             rt.block_on(async move {
                 let res = pipeline.run().await;
                 cleanup.close_async().await;
@@ -196,6 +215,7 @@ impl PyPipeline {
                     files_written: stats.files_written,
                     bytes_written: stats.bytes_written,
                     elapsed_seconds: summary.elapsed.as_secs_f64(),
+                    cursor: summary.cursor.map(PyCursor::from_core),
                 })
             }
             Err(err) => {
@@ -226,6 +246,10 @@ impl PyPipeline {
         }
         self.config
             .extraction_metadata
+            .validate()
+            .map_err(|err| core_err_to_py_err(py, err))?;
+        self.config
+            .state
             .validate()
             .map_err(|err| core_err_to_py_err(py, err))?;
         self.sink

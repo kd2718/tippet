@@ -1622,8 +1622,10 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "chrono",
  "futures-util",
  "pyo3",
+ "serde_json",
  "tippet-core",
  "tippet-parquet",
  "tokio",
