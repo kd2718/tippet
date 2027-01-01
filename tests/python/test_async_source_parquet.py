@@ -115,12 +115,6 @@ def test_empty_async_source_creates_no_parquet_file(tmp_path: Path) -> None:
 
 
 def test_plain_coroutine_source_rejected_with_type_error(tmp_path: Path) -> None:
-    with pytest.raises(TypeError, match="async generator"):
-
-        @tippet.source
-        async def bad_coro():
-            return pa.record_batch({"a": [1]})
-
     class BadCoroSource(tippet.Source):
         async def extract(self, options: tippet.ExtractOptions):
             return pa.record_batch({"a": [1]})

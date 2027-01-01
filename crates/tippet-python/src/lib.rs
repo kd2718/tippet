@@ -1,4 +1,5 @@
 mod arrow_bridge;
+mod async_source;
 mod error;
 mod logging;
 mod parquet;
