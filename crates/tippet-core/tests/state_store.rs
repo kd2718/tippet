@@ -4,7 +4,8 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 use tempfile::TempDir;
 use tippet_core::{
-    Cursor, Error, FileStateStore, NoopStateStore, StateBackend, StateConfig, StateStore,
+    ActiveStateConfig, Cursor, Error, FileStateStore, NoopStateStore, StateBackend, StateConfig,
+    StateStore,
 };
 
 fn sample_cursor(pipeline_id: &str, secs: i64, value: Option<serde_json::Value>) -> Cursor {
@@ -219,8 +220,9 @@ fn state_config_validate_active_checks_enabled_configs() {
             backend: StateBackend::None,
         },
     ];
-    for cfg in inactive_configs {
+    for cfg in &inactive_configs {
         assert_eq!(cfg.validate_active().unwrap(), None);
+        assert!(cfg.validate().is_ok());
     }
 
     let missing_id = StateConfig {
@@ -233,25 +235,36 @@ fn state_config_validate_active_checks_enabled_configs() {
         missing_id.validate_active(),
         Err(Error::Config(_))
     ));
+    assert!(matches!(missing_id.validate(), Err(Error::Config(_))));
 
     let blank_id = StateConfig::enabled("   ");
     assert!(matches!(blank_id.validate_active(), Err(Error::Config(_))));
+    assert!(matches!(blank_id.validate(), Err(Error::Config(_))));
 
     let blank_cursor = StateConfig::enabled("orders").with_cursor_column("   ");
     assert!(matches!(
         blank_cursor.validate_active(),
         Err(Error::Config(_))
     ));
+    assert!(matches!(blank_cursor.validate(), Err(Error::Config(_))));
 
+    let orders = StateConfig::enabled("orders");
     assert_eq!(
-        StateConfig::enabled("orders").validate_active().unwrap(),
-        Some(("orders".to_string(), None))
+        orders.validate_active().unwrap(),
+        Some(ActiveStateConfig {
+            pipeline_id: "orders",
+            cursor_column: None,
+        })
     );
+    assert!(orders.validate().is_ok());
+
+    let orders_cursor = StateConfig::enabled("orders").with_cursor_column("updated_at");
     assert_eq!(
-        StateConfig::enabled("orders")
-            .with_cursor_column("updated_at")
-            .validate_active()
-            .unwrap(),
-        Some(("orders".to_string(), Some("updated_at".to_string())))
+        orders_cursor.validate_active().unwrap(),
+        Some(ActiveStateConfig {
+            pipeline_id: "orders",
+            cursor_column: Some("updated_at"),
+        })
     );
+    assert!(orders_cursor.validate().is_ok());
 }

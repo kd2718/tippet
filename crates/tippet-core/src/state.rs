@@ -111,6 +111,13 @@ impl Default for StateBackend {
     }
 }
 
+/// Borrowed validated parameters for an active **State Store** configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveStateConfig<'a> {
+    pub pipeline_id: &'a str,
+    pub cursor_column: Option<&'a str>,
+}
+
 /// Opt-in **State Store** and **Cursor** tracking configuration for a `Pipeline`.
 ///
 /// Disabled by default (`enabled: false`). When `enabled` is `true` and no
@@ -172,14 +179,20 @@ impl StateConfig {
         self.enabled && !matches!(self.backend, StateBackend::None)
     }
 
-    /// Validate active state configuration and return `(pipeline_id, cursor_column)`.
-    pub fn validate_active(&self) -> Result<Option<(String, Option<String>)>> {
+    /// Validate static state configuration rules (non-empty `pipeline_id` and
+    /// non-empty `cursor_column` when active).
+    pub fn validate(&self) -> Result<()> {
+        self.validate_active().map(|_| ())
+    }
+
+    /// Validate active state configuration and return its borrowed parameters.
+    pub fn validate_active(&self) -> Result<Option<ActiveStateConfig<'_>>> {
         if !self.is_active() {
             return Ok(None);
         }
 
         let pipeline_id = match self.pipeline_id.as_deref() {
-            Some(id) if !id.trim().is_empty() => id.to_string(),
+            Some(id) if !id.trim().is_empty() => id,
             _ => {
                 return Err(Error::config(
                     "state.pipeline_id must be set and non-empty when state tracking is enabled",
@@ -193,11 +206,14 @@ impl StateConfig {
                     "state.cursor_column must not be empty when specified",
                 ));
             }
-            Some(col) => Some(col.to_string()),
+            Some(col) => Some(col),
             None => None,
         };
 
-        Ok(Some((pipeline_id, cursor_column)))
+        Ok(Some(ActiveStateConfig {
+            pipeline_id,
+            cursor_column,
+        }))
     }
 
     /// Construct the default `StateStore` for this configuration's backend.

@@ -171,7 +171,7 @@ impl PyStateConfig {
             backend,
         };
         config
-            .validate_active()
+            .validate()
             .map_err(|err| core_err_to_py_err(py, err))?;
         Ok(Self { config })
     }

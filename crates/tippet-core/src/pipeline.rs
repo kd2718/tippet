@@ -109,7 +109,7 @@ impl Pipeline {
     }
 
     fn resolve_state_context(&self) -> Result<Option<StateContext>> {
-        let Some((pipeline_id, cursor_column)) = self.config.state.validate_active()? else {
+        let Some(active) = self.config.state.validate_active()? else {
             return Ok(None);
         };
 
@@ -119,8 +119,8 @@ impl Pipeline {
         };
 
         Ok(Some(StateContext {
-            pipeline_id,
-            cursor_column,
+            pipeline_id: active.pipeline_id.to_owned(),
+            cursor_column: active.cursor_column.map(str::to_owned),
             store,
         }))
     }

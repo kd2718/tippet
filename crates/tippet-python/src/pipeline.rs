@@ -152,7 +152,13 @@ impl PyPipeline {
     /// Returns the number of source columns when a static schema is available,
     /// or `None` for dynamic-schema sources.
     fn validate(&self, py: Python<'_>) -> PyResult<Option<usize>> {
-        let cursor_column = self.validate_static_config(py)?;
+        self.validate_static_config(py)?;
+        let cursor_column = self
+            .config
+            .state
+            .validate_active()
+            .map_err(|err| core_err_to_py_err(py, err))?
+            .and_then(|active| active.cursor_column);
         let source_bound = self.source.bind(py);
         let adapter = PySourceAdapter::prepare(py, source_bound)?;
 
@@ -162,7 +168,7 @@ impl PyPipeline {
                 .check_schema(schema.as_ref())
                 .map_err(|err| core_err_to_py_err(py, err))?;
             if let Some(cursor_column) = cursor_column {
-                validate_cursor_column(&cursor_column, schema.as_ref())
+                validate_cursor_column(cursor_column, schema.as_ref())
                     .map_err(|err| core_err_to_py_err(py, err))?;
             }
             Ok(Some(schema.fields().len()))
@@ -231,7 +237,7 @@ impl PyPipeline {
 }
 
 impl PyPipeline {
-    fn validate_static_config(&self, py: Python<'_>) -> PyResult<Option<String>> {
+    fn validate_static_config(&self, py: Python<'_>) -> PyResult<()> {
         if self.config.batch_size == 0 {
             return Err(core_err_to_py_err(
                 py,
@@ -248,17 +254,15 @@ impl PyPipeline {
             .extraction_metadata
             .validate()
             .map_err(|err| core_err_to_py_err(py, err))?;
-        let cursor_column = self
-            .config
+        self.config
             .state
-            .validate_active()
-            .map_err(|err| core_err_to_py_err(py, err))?
-            .and_then(|(_, col)| col);
+            .validate()
+            .map_err(|err| core_err_to_py_err(py, err))?;
         self.sink
             .config
             .validate()
             .map_err(|err| core_err_to_py_err(py, err))?;
-        Ok(cursor_column)
+        Ok(())
     }
 }
 
