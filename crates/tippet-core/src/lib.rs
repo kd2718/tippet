@@ -16,7 +16,6 @@ pub use error::{Error, Result};
 pub use metadata::{EXTRACTED_AT_COLUMN, ExtractionMetadataConfig, RUN_ID_COLUMN};
 pub use pipeline::{DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, Pipeline, PipelineConfig, RunSummary};
 pub use state::{
-    ActiveStateConfig, DEFAULT_STATE_FILE_PATH, FileStateStore, NoopStateStore, StateBackend,
-    StateConfig,
+    DEFAULT_STATE_FILE_PATH, FileStateStore, NoopStateStore, StateBackend, StateConfig,
 };
 pub use traits::{Connector, ExtractOptions, RecordBatchStream, Sink, Source, StateStore};

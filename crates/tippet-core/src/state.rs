@@ -4,12 +4,13 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use arrow_schema::Schema;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
 
-use crate::cursor::Cursor;
+use crate::cursor::{Cursor, validate_cursor_column};
 use crate::error::{Error, Result};
 use crate::traits::StateStore;
 
@@ -113,9 +114,9 @@ impl Default for StateBackend {
 
 /// Borrowed validated parameters for an active **State Store** configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActiveStateConfig<'a> {
-    pub pipeline_id: &'a str,
-    pub cursor_column: Option<&'a str>,
+pub(crate) struct ActiveStateConfig<'a> {
+    pub(crate) pipeline_id: &'a str,
+    pub(crate) cursor_column: Option<&'a str>,
 }
 
 /// Opt-in **State Store** and **Cursor** tracking configuration for a `Pipeline`.
@@ -185,8 +186,20 @@ impl StateConfig {
         self.validate_active().map(|_| ())
     }
 
+    /// Validate `cursor_column` against `schema` when state tracking is active
+    /// and a `cursor_column` is configured.
+    pub fn check_schema(&self, schema: &Schema) -> Result<()> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        let Some(cursor_column) = self.cursor_column.as_deref() else {
+            return Ok(());
+        };
+        validate_cursor_column(cursor_column, schema)
+    }
+
     /// Validate active state configuration and return its borrowed parameters.
-    pub fn validate_active(&self) -> Result<Option<ActiveStateConfig<'_>>> {
+    pub(crate) fn validate_active(&self) -> Result<Option<ActiveStateConfig<'_>>> {
         if !self.is_active() {
             return Ok(None);
         }

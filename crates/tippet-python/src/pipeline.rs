@@ -5,7 +5,7 @@ use std::time::Instant;
 use pyo3::prelude::*;
 use tippet_core::{
     DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, Error as CoreError, ExtractionMetadataConfig,
-    Pipeline as CorePipeline, PipelineConfig, StateStore, validate_cursor_column,
+    Pipeline as CorePipeline, PipelineConfig, StateStore,
 };
 use tippet_parquet::ParquetSink;
 use tokio::runtime::Runtime;
@@ -161,16 +161,10 @@ impl PyPipeline {
                 .extraction_metadata
                 .check_schema(schema.as_ref())
                 .map_err(|err| core_err_to_py_err(py, err))?;
-            if let Some(cursor_column) = self
-                .config
+            self.config
                 .state
-                .cursor_column
-                .as_deref()
-                .filter(|_| self.config.state.is_active())
-            {
-                validate_cursor_column(cursor_column, schema.as_ref())
-                    .map_err(|err| core_err_to_py_err(py, err))?;
-            }
+                .check_schema(schema.as_ref())
+                .map_err(|err| core_err_to_py_err(py, err))?;
             Ok(Some(schema.fields().len()))
         } else {
             Ok(None)

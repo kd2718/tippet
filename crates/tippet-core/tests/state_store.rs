@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Field, Schema};
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 use tempfile::TempDir;
 use tippet_core::{
-    ActiveStateConfig, Cursor, Error, FileStateStore, NoopStateStore, StateBackend, StateConfig,
-    StateStore,
+    Cursor, Error, FileStateStore, NoopStateStore, StateBackend, StateConfig, StateStore,
 };
 
 fn sample_cursor(pipeline_id: &str, secs: i64, value: Option<serde_json::Value>) -> Cursor {
@@ -209,7 +209,7 @@ fn state_config_serializes_clean_backend_tag() {
 }
 
 #[test]
-fn state_config_validate_active_checks_enabled_configs() {
+fn state_config_validate_checks_enabled_configs() {
     let inactive_configs = [
         StateConfig::default(),
         StateConfig::none(),
@@ -221,7 +221,6 @@ fn state_config_validate_active_checks_enabled_configs() {
         },
     ];
     for cfg in &inactive_configs {
-        assert_eq!(cfg.validate_active().unwrap(), None);
         assert!(cfg.validate().is_ok());
     }
 
@@ -231,40 +230,67 @@ fn state_config_validate_active_checks_enabled_configs() {
         cursor_column: None,
         backend: StateBackend::default(),
     };
-    assert!(matches!(
-        missing_id.validate_active(),
-        Err(Error::Config(_))
-    ));
     assert!(matches!(missing_id.validate(), Err(Error::Config(_))));
 
     let blank_id = StateConfig::enabled("   ");
-    assert!(matches!(blank_id.validate_active(), Err(Error::Config(_))));
     assert!(matches!(blank_id.validate(), Err(Error::Config(_))));
 
     let blank_cursor = StateConfig::enabled("orders").with_cursor_column("   ");
-    assert!(matches!(
-        blank_cursor.validate_active(),
-        Err(Error::Config(_))
-    ));
     assert!(matches!(blank_cursor.validate(), Err(Error::Config(_))));
 
     let orders = StateConfig::enabled("orders");
-    assert_eq!(
-        orders.validate_active().unwrap(),
-        Some(ActiveStateConfig {
-            pipeline_id: "orders",
-            cursor_column: None,
-        })
-    );
     assert!(orders.validate().is_ok());
 
     let orders_cursor = StateConfig::enabled("orders").with_cursor_column("updated_at");
-    assert_eq!(
-        orders_cursor.validate_active().unwrap(),
-        Some(ActiveStateConfig {
-            pipeline_id: "orders",
-            cursor_column: Some("updated_at"),
-        })
-    );
     assert!(orders_cursor.validate().is_ok());
+}
+
+#[test]
+fn state_config_check_schema_validates_active_cursor_column() {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("active", DataType::Boolean, false),
+    ]);
+
+    // Inactive configs are ignored even when cursor_column is missing or unsupported.
+    let inactive_configs = [
+        StateConfig::default().with_cursor_column("missing"),
+        StateConfig::none().with_cursor_column("active"),
+        StateConfig {
+            enabled: true,
+            pipeline_id: Some("orders".to_string()),
+            cursor_column: Some("missing".to_string()),
+            backend: StateBackend::None,
+        },
+    ];
+    for cfg in &inactive_configs {
+        assert!(cfg.check_schema(&schema).is_ok());
+    }
+
+    // Active config without cursor_column is ignored.
+    assert!(StateConfig::enabled("orders").check_schema(&schema).is_ok());
+
+    // Active config with valid cursor_column succeeds.
+    assert!(
+        StateConfig::enabled("orders")
+            .with_cursor_column("id")
+            .check_schema(&schema)
+            .is_ok()
+    );
+
+    // Active config with missing cursor_column fails.
+    assert!(matches!(
+        StateConfig::enabled("orders")
+            .with_cursor_column("missing")
+            .check_schema(&schema),
+        Err(Error::Config(_))
+    ));
+
+    // Active config with unsupported cursor_column type fails.
+    assert!(matches!(
+        StateConfig::enabled("orders")
+            .with_cursor_column("active")
+            .check_schema(&schema),
+        Err(Error::Config(_))
+    ));
 }
