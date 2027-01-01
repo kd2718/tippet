@@ -163,6 +163,7 @@ impl PyPipeline {
 
         let source_bound = self.source.bind(py);
         let adapter = PySourceAdapter::prepare(py, source_bound)?;
+        let cleanup = adapter.cleanup_handle();
         let sink = ParquetSink::new(self.sink.config.clone())
             .map_err(|err| core_err_to_py_err(py, err))?;
         let stats_handle = sink.stats_handle();
@@ -171,7 +172,11 @@ impl PyPipeline {
 
         let result = py.detach(move || {
             let pipeline = CorePipeline::new(Box::new(adapter), Box::new(sink), config);
-            rt.block_on(pipeline.run())
+            rt.block_on(async move {
+                let res = pipeline.run().await;
+                cleanup.close_async().await;
+                res
+            })
         });
 
         match result {
