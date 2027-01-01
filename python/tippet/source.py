@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 import functools
 import inspect
 from typing import Any, get_type_hints, overload
+
+SourceStream = Iterator[Any] | AsyncIterator[Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,9 +20,10 @@ class ExtractOptions:
 
 
 class Source:
-    """Base class for synchronous custom Tippet **Sources**.
+    """Base class for custom Tippet **Sources** (synchronous or asynchronous).
 
-    Subclasses implement ``extract(options)`` returning an iterator of Arrow
+    Subclasses implement ``extract(options)`` returning an iterator or async
+    iterator (e.g. ``def extract(...)`` or ``async def extract(...)``) of Arrow
     PyCapsule-compatible objects (e.g. ``pyarrow.RecordBatch``,
     ``pyarrow.Table``, ``pyarrow.RecordBatchReader``, ``polars.DataFrame``).
     Override ``schema()`` to declare a static Arrow schema upfront, or leave
@@ -31,7 +34,7 @@ class Source:
         """Return an Arrow schema object (``__arrow_c_schema__``) or ``None``."""
         return None
 
-    def extract(self, options: ExtractOptions) -> Iterator[Any]:
+    def extract(self, options: ExtractOptions) -> SourceStream:
         """Yield Arrow PyCapsule-compatible batch/stream objects."""
         raise NotImplementedError("Subclasses of tippet.Source must implement extract().")
 
@@ -72,18 +75,18 @@ def _resolve_schema(schema: Any | None) -> Any | None:
     return schema
 
 
-def _validate_sync_fn(fn: Callable[..., Any]) -> None:
-    if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
+def _validate_source_fn(fn: Callable[..., Any]) -> None:
+    if inspect.iscoroutinefunction(fn) and not inspect.isasyncgenfunction(fn):
         raise TypeError(
-            f"@tippet.source only supports synchronous functions in this version; "
-            f"got async function '{getattr(fn, '__name__', fn)}'"
+            f"@tippet.source async functions must be async generators (use 'yield'); "
+            f"got coroutine function '{getattr(fn, '__name__', fn)}'"
         )
 
 
 class _BoundFunctionSource(Source):
     def __init__(
         self,
-        fn: Callable[..., Iterator[Any]],
+        fn: Callable[..., SourceStream],
         schema: Any | None,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
@@ -98,7 +101,7 @@ class _BoundFunctionSource(Source):
     def schema(self) -> Any | None:
         return _resolve_schema(self._schema)
 
-    def extract(self, options: ExtractOptions) -> Iterator[Any]:
+    def extract(self, options: ExtractOptions) -> SourceStream:
         if self._pass_options:
             return self._fn(options, *self._args, **self._kwargs)
         return self._fn(*self._args, **self._kwargs)
@@ -107,10 +110,10 @@ class _BoundFunctionSource(Source):
 class _DecoratedSource(Source):
     def __init__(
         self,
-        fn: Callable[..., Iterator[Any]],
+        fn: Callable[..., SourceStream],
         schema: Any | None = None,
     ) -> None:
-        _validate_sync_fn(fn)
+        _validate_source_fn(fn)
         self._fn = fn
         self._schema = schema
         self._sig = inspect.signature(fn)
@@ -123,7 +126,7 @@ class _DecoratedSource(Source):
     def schema(self) -> Any | None:
         return _resolve_schema(self._schema)
 
-    def extract(self, options: ExtractOptions) -> Iterator[Any]:
+    def extract(self, options: ExtractOptions) -> SourceStream:
         if self._takes_options:
             return self._fn(options)
         return self._fn()
@@ -149,7 +152,7 @@ class _DecoratedSource(Source):
 
 
 @overload
-def source(fn: Callable[..., Iterator[Any]]) -> _DecoratedSource: ...
+def source(fn: Callable[..., SourceStream]) -> _DecoratedSource: ...
 
 
 @overload
@@ -157,15 +160,15 @@ def source(
     fn: None = None,
     *,
     schema: Any | None = None,
-) -> Callable[[Callable[..., Iterator[Any]]], _DecoratedSource]: ...
+) -> Callable[[Callable[..., SourceStream]], _DecoratedSource]: ...
 
 
 def source(
-    fn: Callable[..., Iterator[Any]] | None = None,
+    fn: Callable[..., SourceStream] | None = None,
     *,
     schema: Any | None = None,
-) -> _DecoratedSource | Callable[[Callable[..., Iterator[Any]]], _DecoratedSource]:
-    """Decorator turning a synchronous function/generator into a Tippet **Source**.
+) -> _DecoratedSource | Callable[[Callable[..., SourceStream]], _DecoratedSource]:
+    """Decorator turning a sync or async generator function into a Tippet **Source**.
 
     Supports both ``@tippet.source`` and ``@tippet.source(schema=...)``.
     A first positional parameter named ``options`` or annotated as
@@ -175,7 +178,7 @@ def source(
     if fn is not None:
         return _DecoratedSource(fn, schema=schema)
 
-    def decorator(func: Callable[..., Iterator[Any]]) -> _DecoratedSource:
+    def decorator(func: Callable[..., SourceStream]) -> _DecoratedSource:
         return _DecoratedSource(func, schema=schema)
 
     return decorator

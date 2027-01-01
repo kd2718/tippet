@@ -2,7 +2,7 @@ use arrow_array::RecordBatch;
 use arrow_array::ffi_stream::ArrowArrayStreamReader;
 use arrow_schema::SchemaRef;
 use futures_util::stream;
-use pyo3::exceptions::PyStopIteration;
+use pyo3::exceptions::{PyStopIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
@@ -10,12 +10,14 @@ use tippet_core::{Error as CoreError, ExtractOptions, RecordBatchStream, Result,
 use tokio::sync::mpsc;
 
 use crate::arrow_bridge::{ImportedArrow, import_arrow_from_py, import_schema_from_py};
+use crate::async_source::{AsyncCleanupHandle, async_driver_stream};
 use crate::error::PythonSourceError;
 
-/// Wraps a synchronous Python **Source** object as a `tippet_core::Source`.
+/// Wraps a synchronous or asynchronous Python **Source** object as a `tippet_core::Source`.
 pub struct PySourceAdapter {
     source_obj: Py<PyAny>,
     cached_schema: Option<SchemaRef>,
+    cleanup: AsyncCleanupHandle,
 }
 
 impl PySourceAdapter {
@@ -24,8 +26,8 @@ impl PySourceAdapter {
     /// calling `schema()` twice).
     pub fn prepare(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<Self> {
         if !source.hasattr("extract")? {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "source must define an extract(options) method returning an iterator of Arrow objects",
+            return Err(PyTypeError::new_err(
+                "source must define an extract(options) method returning an iterator or async iterator of Arrow objects",
             ));
         }
 
@@ -33,16 +35,22 @@ impl PySourceAdapter {
         Ok(Self {
             source_obj: source.clone().unbind(),
             cached_schema,
+            cleanup: AsyncCleanupHandle::default(),
         })
     }
 
     pub fn static_schema(&self) -> Option<&SchemaRef> {
         self.cached_schema.as_ref()
     }
+
+    pub fn cleanup_handle(&self) -> AsyncCleanupHandle {
+        self.cleanup.clone()
+    }
 }
 
 static DEFAULT_SOURCE_SCHEMA: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static EXTRACT_OPTIONS_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static CREATE_ASYNC_DRIVER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 fn is_default_source_schema(py: Python<'_>, schema_attr: &Bound<'_, PyAny>) -> bool {
     let Ok(func) = schema_attr.getattr("__func__") else {
@@ -80,7 +88,7 @@ fn resolve_static_schema(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<
     import_schema_from_py(&result).map(Some)
 }
 
-fn wrap_py_err(err: PyErr) -> CoreError {
+pub(crate) fn wrap_py_err(err: PyErr) -> CoreError {
     CoreError::source(PythonSourceError::new(err))
 }
 
@@ -96,18 +104,52 @@ fn build_py_extract_options(py: Python<'_>, options: &ExtractOptions) -> PyResul
     Ok(obj.unbind())
 }
 
+enum ExtractedIter {
+    Sync(Py<PyAny>),
+    Async(Py<PyAny>),
+}
+
 fn call_extract_iter(
     py: Python<'_>,
     source_obj: &Py<PyAny>,
     options: &ExtractOptions,
-) -> std::result::Result<Py<PyAny>, CoreError> {
+) -> std::result::Result<ExtractedIter, CoreError> {
     let py_options = build_py_extract_options(py, options).map_err(wrap_py_err)?;
     let source_bound = source_obj.bind(py);
     let iterable = source_bound
         .call_method1("extract", (py_options,))
         .map_err(wrap_py_err)?;
+
+    if iterable.hasattr("__aiter__").map_err(wrap_py_err)? {
+        let aiter = iterable.call_method0("__aiter__").map_err(wrap_py_err)?;
+        let create_driver = CREATE_ASYNC_DRIVER
+            .get_or_try_init(py, || {
+                let mod_rt = py.import("tippet._async_runtime")?;
+                Ok::<_, PyErr>(mod_rt.getattr("create_driver")?.unbind())
+            })
+            .map_err(wrap_py_err)?;
+        let driver = create_driver
+            .bind(py)
+            .call1((aiter,))
+            .map_err(wrap_py_err)?;
+        return Ok(ExtractedIter::Async(driver.unbind()));
+    }
+
+    // Detect plain coroutine functions (async def without yield) and close the
+    // coroutine cleanly to avoid RuntimeWarning before raising TypeError.
+    if !iterable.hasattr("__iter__").map_err(wrap_py_err)?
+        && iterable.hasattr("__await__").map_err(wrap_py_err)?
+    {
+        if let Ok(close_fn) = iterable.getattr("close") {
+            let _ = close_fn.call0();
+        }
+        return Err(wrap_py_err(PyTypeError::new_err(
+            "extract() returned a coroutine; async sources must be async generators (use 'yield') or return an AsyncIterator",
+        )));
+    }
+
     let iter = iterable.try_iter().map_err(wrap_py_err)?;
-    Ok(iter.into_any().unbind())
+    Ok(ExtractedIter::Sync(iter.into_any().unbind()))
 }
 
 enum NextItem {
@@ -131,7 +173,7 @@ fn pull_next_item(py: Python<'_>, iter_obj: &Py<PyAny>) -> std::result::Result<N
     }
 }
 
-fn pull_next_from_stream(
+pub(crate) fn pull_next_from_stream(
     reader: &mut ArrowArrayStreamReader,
 ) -> Option<std::result::Result<RecordBatch, CoreError>> {
     reader.next().map(|res| res.map_err(CoreError::source))
@@ -151,64 +193,74 @@ impl Source for PySourceAdapter {
 
     async fn extract(&self, options: ExtractOptions) -> Result<RecordBatchStream> {
         let source_obj = Python::attach(|py| self.source_obj.clone_ref(py));
-        let iter_obj =
-            tokio::task::spawn_blocking(move || Python::attach(|py| call_extract_iter(py, &source_obj, &options)))
-                .await
-                .map_err(|err| CoreError::TaskJoin(err.to_string()))??;
+        let extracted = tokio::task::spawn_blocking(move || {
+            Python::attach(|py| call_extract_iter(py, &source_obj, &options))
+        })
+        .await
+        .map_err(|err| CoreError::TaskJoin(err.to_string()))??;
 
-        let (tx, rx) = mpsc::channel::<Result<RecordBatch>>(2);
+        match extracted {
+            ExtractedIter::Async(driver) => {
+                let driver_for_cleanup = Python::attach(|py| driver.clone_ref(py));
+                self.cleanup.register(driver_for_cleanup);
+                Ok(async_driver_stream(driver, self.cleanup.clone()))
+            }
+            ExtractedIter::Sync(iter_obj) => {
+                let (tx, rx) = mpsc::channel::<Result<RecordBatch>>(2);
 
-        tokio::task::spawn_blocking(move || {
-            let mut active_stream: Option<ArrowArrayStreamReader> = None;
-            loop {
-                if tx.is_closed() {
-                    break;
-                }
+                tokio::task::spawn_blocking(move || {
+                    let mut active_stream: Option<ArrowArrayStreamReader> = None;
+                    loop {
+                        if tx.is_closed() {
+                            break;
+                        }
 
-                if let Some(ref mut reader) = active_stream {
-                    // Hold the GIL while advancing the C Arrow stream in case it is backed
-                    // by a Python generator / RecordBatchReader callback.
-                    let next = Python::attach(|_| pull_next_from_stream(reader));
-                    match next {
-                        Some(Ok(batch)) => {
-                            if tx.blocking_send(Ok(batch)).is_err() {
+                        if let Some(ref mut reader) = active_stream {
+                            // Hold the GIL while advancing the C Arrow stream in case it is backed
+                            // by a Python generator / RecordBatchReader callback.
+                            let next = Python::attach(|_| pull_next_from_stream(reader));
+                            match next {
+                                Some(Ok(batch)) => {
+                                    if tx.blocking_send(Ok(batch)).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Some(Err(err)) => {
+                                    let _ = tx.blocking_send(Err(err));
+                                    break;
+                                }
+                                None => {
+                                    active_stream = None;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let next = Python::attach(|py| pull_next_item(py, &iter_obj));
+                        match next {
+                            Ok(NextItem::Batch(batch)) => {
+                                if tx.blocking_send(Ok(batch)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(NextItem::Stream(reader)) => {
+                                active_stream = Some(reader);
+                            }
+                            Ok(NextItem::Done) => break,
+                            Err(err) => {
+                                let _ = tx.blocking_send(Err(err));
                                 break;
                             }
-                            continue;
-                        }
-                        Some(Err(err)) => {
-                            let _ = tx.blocking_send(Err(err));
-                            break;
-                        }
-                        None => {
-                            active_stream = None;
-                            continue;
                         }
                     }
-                }
+                });
 
-                let next = Python::attach(|py| pull_next_item(py, &iter_obj));
-                match next {
-                    Ok(NextItem::Batch(batch)) => {
-                        if tx.blocking_send(Ok(batch)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(NextItem::Stream(reader)) => {
-                        active_stream = Some(reader);
-                    }
-                    Ok(NextItem::Done) => break,
-                    Err(err) => {
-                        let _ = tx.blocking_send(Err(err));
-                        break;
-                    }
-                }
+                let batch_stream = stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|item| (item, rx))
+                });
+                Ok(Box::pin(batch_stream))
             }
-        });
-
-        let batch_stream = stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        Ok(Box::pin(batch_stream))
+        }
     }
 }

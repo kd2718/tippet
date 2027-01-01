@@ -175,12 +175,12 @@ def test_validate_does_not_create_files_or_call_extract(tmp_path: Path) -> None:
     assert not (tmp_path / "nested").exists()
 
 
-def test_async_source_function_rejected_with_type_error() -> None:
-    with pytest.raises(TypeError, match="synchronous"):
+def test_non_generator_async_coroutine_source_rejected_with_type_error() -> None:
+    with pytest.raises(TypeError, match="async generator"):
 
         @tippet.source
-        async def async_src():
-            yield pa.record_batch({"a": [1]})
+        async def async_coro_src():
+            return pa.record_batch({"a": [1]})
 
 
 def test_pipeline_run_releases_gil(tmp_path: Path) -> None:
