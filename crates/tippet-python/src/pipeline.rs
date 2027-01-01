@@ -153,12 +153,6 @@ impl PyPipeline {
     /// or `None` for dynamic-schema sources.
     fn validate(&self, py: Python<'_>) -> PyResult<Option<usize>> {
         self.validate_static_config(py)?;
-        let cursor_column = self
-            .config
-            .state
-            .validate_active()
-            .map_err(|err| core_err_to_py_err(py, err))?
-            .and_then(|active| active.cursor_column);
         let source_bound = self.source.bind(py);
         let adapter = PySourceAdapter::prepare(py, source_bound)?;
 
@@ -167,7 +161,13 @@ impl PyPipeline {
                 .extraction_metadata
                 .check_schema(schema.as_ref())
                 .map_err(|err| core_err_to_py_err(py, err))?;
-            if let Some(cursor_column) = cursor_column {
+            if let Some(cursor_column) = self
+                .config
+                .state
+                .cursor_column
+                .as_deref()
+                .filter(|_| self.config.state.is_active())
+            {
                 validate_cursor_column(cursor_column, schema.as_ref())
                     .map_err(|err| core_err_to_py_err(py, err))?;
             }
