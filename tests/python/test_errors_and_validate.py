@@ -233,3 +233,53 @@ tippet.Pipeline(src, tippet.ParquetSink({str(tmp_path / 'env.parquet')!r})).run(
         env=env,
     )
     assert "pipeline succeeded" in result.stderr
+
+
+def test_validate_metadata_collision_precedence_and_dynamic_source_config_checks(
+    tmp_path: Path,
+) -> None:
+    extract_called = False
+    colliding_schema = pa.schema([("id", pa.int64()), ("_tippet_run_id", pa.string())])
+
+    @tippet.source(schema=colliding_schema)
+    def colliding_static():
+        nonlocal extract_called
+        extract_called = True
+        yield pa.record_batch({"id": [1], "_tippet_run_id": ["x"]}, schema=colliding_schema)
+
+    out = tmp_path / "validate_order.parquet"
+    with pytest.raises(tippet.SchemaError, match="_tippet_run_id"):
+        tippet.Pipeline(
+            colliding_static,
+            tippet.ParquetSink(out),
+            extraction_metadata=tippet.ExtractionMetadata(),
+            state=tippet.StateConfig(pipeline_id="orders", cursor_column="missing_col"),
+        ).validate()
+    assert not extract_called
+    assert not out.exists()
+
+    @tippet.source
+    def dynamic_src():
+        nonlocal extract_called
+        extract_called = True
+        yield pa.record_batch({"id": [1]})
+
+    with pytest.raises(tippet.ConfigError, match="batch_size"):
+        tippet.Pipeline(
+            dynamic_src,
+            tippet.ParquetSink(out),
+            batch_size=0,
+        ).validate()
+    assert not extract_called
+
+    assert (
+        tippet.Pipeline(
+            dynamic_src,
+            tippet.ParquetSink(out),
+            extraction_metadata=tippet.ExtractionMetadata(),
+            state=tippet.StateConfig(pipeline_id="orders", cursor_column="deferred_col"),
+        ).validate()
+        is None
+    )
+    assert not extract_called
+    assert not out.exists()
