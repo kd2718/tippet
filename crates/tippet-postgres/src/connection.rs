@@ -19,10 +19,8 @@ impl PostgresConnection {
     pub fn new(config: PostgresConnectionConfig) -> Result<Self, PostgresError> {
         config.validate()?;
 
-        let pg_config: tokio_postgres::Config = config
-            .url
-            .parse()
-            .map_err(|err: tokio_postgres::Error| {
+        let pg_config: tokio_postgres::Config =
+            config.url.parse().map_err(|err: tokio_postgres::Error| {
                 PostgresError::Config(format!("invalid PostgreSQL connection URL: {err}"))
             })?;
 

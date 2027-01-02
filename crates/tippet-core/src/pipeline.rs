@@ -133,7 +133,8 @@ impl BatchProcessor {
         cursor_column: Option<String>,
         run_started_at: DateTime<Utc>,
     ) -> Result<Self> {
-        let mut decorator = MetadataDecorator::for_run(&config.extraction_metadata, run_started_at)?;
+        let mut decorator =
+            MetadataDecorator::for_run(&config.extraction_metadata, run_started_at)?;
 
         let cursor_tracker = if source.has_static_schema() {
             if decorator.is_some() || cursor_column.is_some() {

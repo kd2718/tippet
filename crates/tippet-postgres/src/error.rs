@@ -10,7 +10,9 @@ pub enum PostgresError {
         type_name: String,
     },
 
-    #[error("numeric value for column '{column}' cannot be represented as Decimal128({precision}, {scale}): {reason}")]
+    #[error(
+        "numeric value for column '{column}' cannot be represented as Decimal128({precision}, {scale}): {reason}"
+    )]
     NumericConversion {
         column: String,
         precision: u8,

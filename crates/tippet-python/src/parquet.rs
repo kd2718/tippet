@@ -73,7 +73,9 @@ impl PyParquetSink {
         config.compression = parse_compression(compression)?;
         config.row_group_size = row_group_size;
         config.write_mode = parse_write_mode(write_mode)?;
-        config.validate().map_err(|err| core_err_to_py_err(py, err))?;
+        config
+            .validate()
+            .map_err(|err| core_err_to_py_err(py, err))?;
 
         Ok(Self { config })
     }

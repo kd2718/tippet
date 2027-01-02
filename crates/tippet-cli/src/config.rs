@@ -742,12 +742,12 @@ impl TippetConfig {
         };
 
         match (entry.source.connector_type.as_deref(), conn_type) {
-            (Some(explicit), Some(inferred)) if explicit != inferred => Err(CliError::config(
-                format!(
+            (Some(explicit), Some(inferred)) if explicit != inferred => {
+                Err(CliError::config(format!(
                     "pipeline '{entry_label}': source.type '{explicit}' does not match connection '{}' type '{inferred}'",
                     entry.source.connection.as_deref().unwrap_or("")
-                ),
-            )),
+                )))
+            }
             (Some(explicit), _) => Ok(explicit.to_string()),
             (None, Some(inferred)) => Ok(inferred.to_string()),
             (None, None) => Err(CliError::config(format!(

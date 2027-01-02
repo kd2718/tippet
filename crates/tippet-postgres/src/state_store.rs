@@ -84,11 +84,7 @@ impl PostgresStateStore {
 #[async_trait]
 impl StateStore for PostgresStateStore {
     async fn get(&self, pipeline_id: &str) -> CoreResult<Option<Cursor>> {
-        let client = self
-            .connection
-            .get()
-            .await
-            .map_err(Error::state_store)?;
+        let client = self.connection.get().await.map_err(Error::state_store)?;
 
         let row = client
             .query_opt(&self.sql.get, &[&pipeline_id])
@@ -109,11 +105,7 @@ impl StateStore for PostgresStateStore {
 
     async fn set(&self, cursor: &Cursor) -> CoreResult<()> {
         let payload = serde_json::to_string(cursor).map_err(Error::state_store)?;
-        let client = self
-            .connection
-            .get()
-            .await
-            .map_err(Error::state_store)?;
+        let client = self.connection.get().await.map_err(Error::state_store)?;
 
         client
             .execute(&self.sql.upsert, &[&cursor.pipeline_id, &payload])

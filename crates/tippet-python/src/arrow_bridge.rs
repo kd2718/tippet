@@ -128,9 +128,8 @@ pub fn import_arrow_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ImportedArrow> {
         // SAFETY: `expect_capsule` verified the capsule name is `arrow_array_stream` and pointer
         // is non-null. `FFI_ArrowArrayStream::from_raw` moves ownership into Rust and leaves an
         // empty stream in the capsule so its destructor is a no-op.
-        let ffi_stream = unsafe {
-            FFI_ArrowArrayStream::from_raw(ptr.as_ptr().cast::<FFI_ArrowArrayStream>())
-        };
+        let ffi_stream =
+            unsafe { FFI_ArrowArrayStream::from_raw(ptr.as_ptr().cast::<FFI_ArrowArrayStream>()) };
         let reader = ArrowArrayStreamReader::try_new(ffi_stream).map_err(|err| {
             PyTypeError::new_err(format!(
                 "failed to import Arrow stream from {}: {err}",

@@ -4,8 +4,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::task::JoinSet;
 use tippet_core::{Cursor, FileStateStore, Pipeline, PipelineConfig, StateStore};
+use tokio::task::JoinSet;
 
 use crate::config::{ResolvedPipeline, ResolvedStateBackend, TippetConfig, filter_pipelines};
 use crate::error::CliError;
@@ -61,8 +61,15 @@ pub async fn execute_run(
     validate_pipelines(registry, &connections, &pipelines)?;
 
     if options.dry_run {
-        return execute_dry_run(config, registry, &connections, pipelines, options, run_start)
-            .await;
+        return execute_dry_run(
+            config,
+            registry,
+            &connections,
+            pipelines,
+            options,
+            run_start,
+        )
+        .await;
     }
 
     let state_stores = build_state_stores(config, registry, &connections, &pipelines).await?;
@@ -78,7 +85,11 @@ pub async fn execute_run(
                 Err(err) => {
                     let msg = err.to_string();
                     tracing::error!(pipeline = %name, error = %msg, "pipeline setup failed");
-                    Box::pin(std::future::ready(failed_outcome(name, Duration::ZERO, msg)))
+                    Box::pin(std::future::ready(failed_outcome(
+                        name,
+                        Duration::ZERO,
+                        msg,
+                    )))
                 }
             }
         },
@@ -131,7 +142,8 @@ fn validate_pipelines(
         sink_factory
             .validate_sink(&pipeline.sink)
             .map_err(|err| map_pipeline_error(name, err))?;
-        let (source_factory, source_conn) = source_factory_and_conn(registry, connections, pipeline)?;
+        let (source_factory, source_conn) =
+            source_factory_and_conn(registry, connections, pipeline)?;
         source_factory
             .validate_source(source_conn, &pipeline.source)
             .map_err(|err| map_pipeline_error(name, err))?;
@@ -143,7 +155,13 @@ fn source_factory_and_conn<'a>(
     registry: &ConnectorRegistry,
     connections: &'a HashMap<String, ConnectionHandle>,
     pipeline: &ResolvedPipeline,
-) -> Result<(Arc<dyn crate::registry::ConnectorFactory>, Option<&'a ConnectionHandle>), CliError> {
+) -> Result<
+    (
+        Arc<dyn crate::registry::ConnectorFactory>,
+        Option<&'a ConnectionHandle>,
+    ),
+    CliError,
+> {
     let factory = registry.get(&pipeline.source.connector_type)?;
     let conn = pipeline
         .source
@@ -452,9 +470,10 @@ fn build_needed_connections(
 
     let mut built = HashMap::new();
     for name in needed {
-        let conn_cfg = config.connections.get(name).ok_or_else(|| {
-            CliError::config(format!("unknown connection '{name}'"))
-        })?;
+        let conn_cfg = config
+            .connections
+            .get(name)
+            .ok_or_else(|| CliError::config(format!("unknown connection '{name}'")))?;
         let factory = registry.get(&conn_cfg.connector_type)?;
         let conn = factory.build_connection(name, &conn_cfg.settings)?;
         built.insert(name.to_string(), conn);

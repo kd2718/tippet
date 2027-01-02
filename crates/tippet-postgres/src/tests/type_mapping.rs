@@ -304,9 +304,7 @@ fn date_and_timestamp_conversions_handle_epoch_pre_epoch_and_timezones() {
         + 123_456;
     assert_eq!(naive_timestamp_to_micros(naive), expected_micros);
 
-    let utc = Utc
-        .with_ymd_and_hms(2025, 1, 15, 12, 30, 45)
-        .unwrap()
+    let utc = Utc.with_ymd_and_hms(2025, 1, 15, 12, 30, 45).unwrap()
         + chrono::Duration::microseconds(123_456);
     assert_eq!(utc_timestamp_to_micros(utc), expected_micros);
 }
