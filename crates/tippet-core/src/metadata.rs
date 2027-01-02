@@ -116,12 +116,13 @@ fn check_column_collisions<'a>(
 }
 
 /// Per-run batch decorator that stamps configured Extraction Metadata columns
-/// onto every `RecordBatch`.
+/// onto every `RecordBatch`, caching the augmented output schema per run.
 pub(crate) struct MetadataDecorator {
     extracted_at_micros: Option<i64>,
     run_id: Option<String>,
     tags: Vec<(String, String)>,
     metadata_fields: Vec<Arc<Field>>,
+    cached_schema: Option<(SchemaRef, SchemaRef)>,
 }
 
 impl MetadataDecorator {
@@ -167,32 +168,42 @@ impl MetadataDecorator {
             run_id,
             tags,
             metadata_fields,
+            cached_schema: None,
         }))
     }
 
-    pub(crate) fn check_schema(&self, source_schema: &Schema) -> Result<()> {
-        check_column_collisions(
-            source_schema,
-            self.metadata_fields.iter().map(|f| f.name().as_str()),
-        )
-    }
+    /// Return the augmented output schema for `source_schema`, reusing the
+    /// per-run cached `SchemaRef` when `source_schema` matches the last seen
+    /// schema (by pointer identity or value equality).
+    pub(crate) fn output_schema(&mut self, source_schema: &SchemaRef) -> Result<SchemaRef> {
+        if let Some((cached_src, cached_out)) = &self.cached_schema
+            && (Arc::ptr_eq(cached_src, source_schema) || cached_src == source_schema)
+        {
+            return Ok(Arc::clone(cached_out));
+        }
 
-    pub(crate) fn decorate_schema(&self, source_schema: &Schema) -> Result<SchemaRef> {
-        self.check_schema(source_schema)?;
+        check_column_collisions(
+            source_schema.as_ref(),
+            self.metadata_fields.iter().map(|f| f.name().as_str()),
+        )?;
         let mut fields =
             Vec::with_capacity(source_schema.fields().len() + self.metadata_fields.len());
         fields.extend(source_schema.fields().iter().cloned());
         fields.extend(self.metadata_fields.iter().cloned());
-        Ok(Arc::new(Schema::new_with_metadata(
+        let output = Arc::new(Schema::new_with_metadata(
             fields,
             source_schema.metadata().clone(),
-        )))
+        ));
+        self.cached_schema = Some((Arc::clone(source_schema), Arc::clone(&output)));
+        Ok(output)
     }
 
-    pub(crate) fn decorate_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
+    pub(crate) fn decorate_with_schema(
+        &self,
+        batch: RecordBatch,
+        output_schema: SchemaRef,
+    ) -> Result<RecordBatch> {
         let num_rows = batch.num_rows();
-        let output_schema = self.decorate_schema(batch.schema().as_ref())?;
-
         let mut columns: Vec<ArrayRef> =
             Vec::with_capacity(batch.num_columns() + self.metadata_fields.len());
         columns.extend_from_slice(batch.columns());

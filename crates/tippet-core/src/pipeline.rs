@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_schema::{Schema, SchemaRef};
 use chrono::Utc;
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -35,6 +36,45 @@ impl Default for PipelineConfig {
             extraction_metadata: ExtractionMetadataConfig::default(),
             state: StateConfig::default(),
         }
+    }
+}
+
+impl PipelineConfig {
+    /// Validate static **Pipeline** configuration rules: positive `batch_size`
+    /// and `buffer_size`, `ExtractionMetadataConfig`, and `StateConfig`.
+    pub fn validate(&self) -> Result<()> {
+        if self.batch_size == 0 {
+            return Err(Error::config("batch_size must be greater than 0"));
+        }
+        if self.buffer_size == 0 {
+            return Err(Error::config("buffer_size must be greater than 0"));
+        }
+        self.extraction_metadata.validate()?;
+        self.state.validate()?;
+        Ok(())
+    }
+
+    /// Validate **Extraction Metadata** collisions and active `state.cursor_column`
+    /// rules against `schema` in canonical precedence order (metadata first).
+    pub fn validate_schema(&self, schema: &Schema) -> Result<()> {
+        self.extraction_metadata.check_schema(schema)?;
+        self.state.check_schema(schema)?;
+        Ok(())
+    }
+
+    /// Validate static configuration and, when `source.has_static_schema()` is
+    /// `true`, discover and validate its schema without calling `extract()`.
+    ///
+    /// Returns `Ok(Some(schema))` for static-schema **Sources**, or `Ok(None)`
+    /// for dynamic-schema **Sources** without calling `source.schema()`.
+    pub async fn validate_source(&self, source: &dyn Source) -> Result<Option<SchemaRef>> {
+        self.validate()?;
+        if !source.has_static_schema() {
+            return Ok(None);
+        }
+        let schema = source.schema().await?;
+        self.validate_schema(schema.as_ref())?;
+        Ok(Some(schema))
     }
 }
 
@@ -126,25 +166,20 @@ impl Pipeline {
     }
 
     pub async fn run(mut self) -> Result<RunSummary> {
-        if self.config.batch_size == 0 {
-            return Err(Error::config("batch_size must be greater than 0"));
-        }
-        if self.config.buffer_size == 0 {
-            return Err(Error::config("buffer_size must be greater than 0"));
-        }
+        self.config.validate()?;
 
         let state_ctx = self.resolve_state_context()?;
         let start = Instant::now();
         let run_started_at = Utc::now();
-        let decorator = MetadataDecorator::for_run(&self.config.extraction_metadata)?;
+        let mut decorator = MetadataDecorator::for_run(&self.config.extraction_metadata)?;
         let cursor_column = state_ctx.as_ref().and_then(|ctx| ctx.cursor_column.clone());
 
         let has_static_schema = self.source.has_static_schema();
         let mut cursor_tracker = if has_static_schema {
             if decorator.is_some() || cursor_column.is_some() {
                 let schema = self.source.schema().await?;
-                if let Some(ref dec) = decorator {
-                    dec.check_schema(schema.as_ref())?;
+                if let Some(ref mut dec) = decorator {
+                    let _ = dec.output_schema(&schema)?;
                 }
                 match cursor_column {
                     Some(col) => Some(CursorTracker::new(col, schema.as_ref())?),
@@ -194,18 +229,20 @@ impl Pipeline {
         while let Some(batch) = rx.recv().await {
             let batch_rows = batch.num_rows() as u64;
             let result = async {
-                if !has_static_schema
-                    && batches_processed == 0
-                    && let Some(ref dec) = decorator
-                {
-                    dec.check_schema(batch.schema().as_ref())?;
-                }
+                let output_schema = match decorator.as_mut() {
+                    Some(dec) => Some(dec.output_schema(&batch.schema())?),
+                    None => None,
+                };
                 if let Some(ref mut tracker) = cursor_tracker {
                     tracker.observe_batch(&batch)?;
                 }
-                match &decorator {
-                    Some(dec) => self.sink.write_batch(dec.decorate_batch(batch)?).await,
-                    None => self.sink.write_batch(batch).await,
+                match (&decorator, output_schema) {
+                    (Some(dec), Some(schema)) => {
+                        self.sink
+                            .write_batch(dec.decorate_with_schema(batch, schema)?)
+                            .await
+                    }
+                    _ => self.sink.write_batch(batch).await,
                 }
             }
             .await;

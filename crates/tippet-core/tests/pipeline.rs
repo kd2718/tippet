@@ -12,8 +12,9 @@ use common::{DropGuard, FakeSink, SinkState, TestError};
 use futures_util::stream;
 use serde_json::json;
 use tippet_core::{
-    Connector, Cursor, Error, ExtractOptions, Pipeline, PipelineConfig, RecordBatchStream, Result,
-    Sink, Source, StateStore, async_trait,
+    Connector, Cursor, Error, ExtractOptions, ExtractionMetadataConfig, Pipeline, PipelineConfig,
+    RUN_ID_COLUMN, RecordBatchStream, Result, Sink, Source, StateBackend, StateConfig, StateStore,
+    async_trait,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -516,4 +517,166 @@ async fn core_traits_are_object_safe_for_dynamic_dispatch() {
     };
     store.set(&cursor).await.unwrap();
     assert_eq!(store.get("orders").await.unwrap(), Some(cursor));
+}
+
+struct DynamicValidateSource {
+    schema_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Source for DynamicValidateSource {
+    fn has_static_schema(&self) -> bool {
+        false
+    }
+
+    async fn schema(&self) -> Result<SchemaRef> {
+        self.schema_calls.fetch_add(1, Ordering::SeqCst);
+        panic!("schema() must not be called for dynamic-schema Source")
+    }
+
+    async fn extract(&self, _options: ExtractOptions) -> Result<RecordBatchStream> {
+        panic!("extract() must not be called during validation")
+    }
+}
+
+struct CountingSchemaSource {
+    schema: SchemaRef,
+    schema_calls: Arc<AtomicUsize>,
+    extract_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Source for CountingSchemaSource {
+    async fn schema(&self) -> Result<SchemaRef> {
+        self.schema_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::clone(&self.schema))
+    }
+
+    async fn extract(&self, _options: ExtractOptions) -> Result<RecordBatchStream> {
+        self.extract_calls.fetch_add(1, Ordering::SeqCst);
+        panic!("extract() must not be called during validation")
+    }
+}
+
+#[test]
+fn pipeline_config_validate_checks_static_invariants() {
+    assert!(PipelineConfig::default().validate().is_ok());
+
+    let zero_batch = PipelineConfig {
+        batch_size: 0,
+        ..Default::default()
+    };
+    assert!(matches!(zero_batch.validate(), Err(Error::Config(_))));
+
+    let zero_buffer = PipelineConfig {
+        buffer_size: 0,
+        ..Default::default()
+    };
+    assert!(matches!(zero_buffer.validate(), Err(Error::Config(_))));
+
+    let bad_meta = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig {
+            enabled: true,
+            tags: std::collections::BTreeMap::from([(String::new(), "v".to_string())]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(bad_meta.validate(), Err(Error::Config(_))));
+
+    let bad_state = PipelineConfig {
+        state: StateConfig {
+            enabled: true,
+            pipeline_id: Some("   ".to_string()),
+            cursor_column: None,
+            backend: StateBackend::default(),
+        },
+        ..Default::default()
+    };
+    assert!(matches!(bad_state.validate(), Err(Error::Config(_))));
+}
+
+#[tokio::test]
+async fn pipeline_config_validate_source_respects_has_static_schema_and_checks_precedence() {
+    // 1. Dynamic source: validate_source returns Ok(None) without calling schema()
+    let dyn_schema_calls = Arc::new(AtomicUsize::new(0));
+    let dyn_source = DynamicValidateSource {
+        schema_calls: Arc::clone(&dyn_schema_calls),
+    };
+    let dyn_config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        state: StateConfig::enabled("orders").with_cursor_column("deferred_col"),
+        ..Default::default()
+    };
+    let result = dyn_config
+        .validate_source(&dyn_source)
+        .await
+        .expect("dynamic source validation should succeed without schema");
+    assert_eq!(result, None);
+    assert_eq!(dyn_schema_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Dynamic source still rejects invalid static config upfront
+    let bad_dyn_config = PipelineConfig {
+        batch_size: 0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        bad_dyn_config.validate_source(&dyn_source).await,
+        Err(Error::Config(_))
+    ));
+    assert_eq!(dyn_schema_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Static source: returns Some(schema) without calling extract()
+    let schema_calls = Arc::new(AtomicUsize::new(0));
+    let extract_calls = Arc::new(AtomicUsize::new(0));
+    let static_source = CountingSchemaSource {
+        schema: test_schema(),
+        schema_calls: Arc::clone(&schema_calls),
+        extract_calls: Arc::clone(&extract_calls),
+    };
+    let valid_cfg = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        state: StateConfig::enabled("orders").with_cursor_column("id"),
+        ..Default::default()
+    };
+    let returned = valid_cfg
+        .validate_source(&static_source)
+        .await
+        .expect("static source validation should succeed")
+        .expect("static source should return schema");
+    assert_eq!(returned, test_schema());
+    assert_eq!(schema_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(extract_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Static source with invalid config does not call schema()
+    let calls_before = schema_calls.load(Ordering::SeqCst);
+    assert!(matches!(
+        bad_dyn_config.validate_source(&static_source).await,
+        Err(Error::Config(_))
+    ));
+    assert_eq!(schema_calls.load(Ordering::SeqCst), calls_before);
+
+    // 5. Static source: metadata collision takes precedence over cursor error
+    let colliding_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(RUN_ID_COLUMN, DataType::Utf8, true),
+    ]));
+    let colliding_source = CountingSchemaSource {
+        schema: colliding_schema,
+        schema_calls: Arc::new(AtomicUsize::new(0)),
+        extract_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let precedence_cfg = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        state: StateConfig::enabled("orders").with_cursor_column("missing_cursor"),
+        ..Default::default()
+    };
+    let err = precedence_cfg
+        .validate_source(&colliding_source)
+        .await
+        .expect_err("metadata collision should fail before cursor error");
+    assert!(
+        matches!(err, Error::SchemaCollision { ref column } if column == RUN_ID_COLUMN),
+        "expected Error::SchemaCollision for '{RUN_ID_COLUMN}', got {err:?}"
+    );
 }

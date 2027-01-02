@@ -437,4 +437,25 @@ def test_validate_checks_cursor_column_without_mutating_state_file(tmp_path: Pat
     assert not state_path.exists()
     assert not out_path.exists()
 
+    # Metadata collision takes precedence over missing cursor column on validate()
+    colliding_schema = pa.schema([("id", pa.int64()), ("_tippet_run_id", pa.string())])
+
+    @tippet.source(schema=colliding_schema)
+    def colliding_src():
+        nonlocal extract_called
+        extract_called = True
+        yield pa.record_batch({"id": [1], "_tippet_run_id": ["x"]}, schema=colliding_schema)
+
+    with pytest.raises(tippet.SchemaError, match="_tippet_run_id"):
+        tippet.Pipeline(
+            colliding_src,
+            tippet.ParquetSink(out_path),
+            extraction_metadata=tippet.ExtractionMetadata(),
+            state=tippet.StateConfig(pipeline_id="orders", cursor_column="missing"),
+            state_store=store,
+        ).validate()
+    assert not extract_called
+    assert not state_path.exists()
+    assert not out_path.exists()
+
 

@@ -494,3 +494,87 @@ async fn batch_schema_collision_not_in_advertised_schema_still_fails_before_writ
     assert!(sink_state.received.lock().unwrap().is_empty());
     assert!(!sink_state.finished.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn metadata_decorator_reuses_cached_output_schema_across_batches() {
+    // Construct two separate Arc<Schema> allocations with identical fields and metadata.
+    let make_fresh_batch = |id: i64, name: &str| {
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8, true),
+            ],
+            std::collections::HashMap::from([("origin".to_string(), "test".to_string())]),
+        ));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![id])),
+                Arc::new(StringArray::from(vec![Some(name)])),
+            ],
+        )
+        .unwrap()
+    };
+
+    let b1 = make_fresh_batch(1, "alice");
+    let b2 = make_fresh_batch(2, "bob");
+    assert!(!Arc::ptr_eq(&b1.schema(), &b2.schema()));
+
+    let source = FakeSource::new(b1.schema(), vec![b1, b2]);
+    let (sink, sink_state) = FakeSink::new();
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        ..Default::default()
+    };
+
+    Pipeline::new(Box::new(source), Box::new(sink), config)
+        .run()
+        .await
+        .expect("pipeline should succeed");
+
+    let received = sink_state.received.lock().unwrap();
+    assert_eq!(received.len(), 2);
+    assert!(
+        Arc::ptr_eq(&received[0].schema(), &received[1].schema()),
+        "MetadataDecorator must cache and reuse the augmented SchemaRef across batches with equal schemas"
+    );
+}
+
+#[tokio::test]
+async fn metadata_decorator_rebuilds_schema_and_detects_collision_when_batch_schema_changes() {
+    let b1 = make_batch(&[1], &[Some("alice")]);
+    let b2_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("extra", DataType::Int64, true),
+    ]));
+    let b2 = RecordBatch::try_new(
+        b2_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![2])),
+            Arc::new(StringArray::from(vec![Some("bob")])),
+            Arc::new(Int64Array::from(vec![Some(99)])),
+        ],
+    )
+    .unwrap();
+    let b3 = make_batch(&[3], &[Some("carol")]);
+
+    let source = FakeSource::new(source_schema(), vec![b1, b2, b3]);
+    let (sink, sink_state) = FakeSink::new();
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        ..Default::default()
+    };
+
+    Pipeline::new(Box::new(source), Box::new(sink), config)
+        .run()
+        .await
+        .expect("pipeline with changed non-colliding schema should succeed");
+
+    let received = sink_state.received.lock().unwrap();
+    assert_eq!(received.len(), 3);
+    assert_eq!(received[0].schema().fields().len(), 4);
+    assert_eq!(received[1].schema().fields().len(), 5);
+    assert_eq!(received[2].schema().fields().len(), 4);
+    assert!(!Arc::ptr_eq(&received[0].schema(), &received[1].schema()));
+}
