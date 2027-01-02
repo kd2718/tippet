@@ -4,6 +4,18 @@
 - Always open a pull request early (as soon as a branch has an initial commit/push). Mark it as a draft (`--draft`) if the work is still in progress, unfinished, or otherwise not ready for review.
 - When creating GitHub PRs with `gh pr create`, always write the PR body to a temp file (e.g., `/tmp/pr-body.md`) and pass `--body-file /tmp/pr-body.md`. Never use `$(cat <<'EOF'...)` command substitution.
 
+## Verification
+
+- Run `./scripts/check.sh` before committing or opening a PR (`cargo fmt --check`, `cargo clippy -D warnings` across all crates including `tippet-python`, `cargo test`, `maturin develop`, and `pytest`). Use `./scripts/check.sh --rust-only` for fast Rust-only iteration; always run full `./scripts/check.sh` before finishing.
+
+## Code standards & review
+
+- **Minimal public API:** Do not export public types or methods with zero production callers; keep internal helpers private.
+- **Cohesion:** Place conversions and helpers on the data type they read rather than as free functions in a caller module.
+- **Exhaustive state & honest naming:** Avoid impossible wildcard `_` fallbacks when types/matches can be tightened; name mutating or validating functions to reflect their side effects.
+- **Domain & architecture alignment:** Use exact terminology from `GLOSSARY.md` and respect `docs/adr/` unless explicitly reopened.
+- **Fresh-agent review:** When asked to review changes (or before finalizing non-trivial work), review `git diff --merge-base main` in a fresh subagent along two separate axes — **Standards** (the rules above plus Fowler code smells, skipping what `./scripts/check.sh` already enforces) and **Spec** (missing requirements, wrong behavior, scope creep) — and report both axes separately without merging them.
+
 ## Agent skills
 
 ### Issue tracker
