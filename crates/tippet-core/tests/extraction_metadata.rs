@@ -566,15 +566,51 @@ async fn metadata_decorator_rebuilds_schema_and_detects_collision_when_batch_sch
         ..Default::default()
     };
 
-    Pipeline::new(Box::new(source), Box::new(sink), config)
+    Pipeline::new(Box::new(source), Box::new(sink), config.clone())
         .run()
         .await
         .expect("pipeline with changed non-colliding schema should succeed");
 
-    let received = sink_state.received.lock().unwrap();
-    assert_eq!(received.len(), 3);
-    assert_eq!(received[0].schema().fields().len(), 4);
-    assert_eq!(received[1].schema().fields().len(), 5);
-    assert_eq!(received[2].schema().fields().len(), 4);
-    assert!(!Arc::ptr_eq(&received[0].schema(), &received[1].schema()));
+    {
+        let received = sink_state.received.lock().unwrap();
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0].schema().fields().len(), 4);
+        assert_eq!(received[1].schema().fields().len(), 5);
+        assert_eq!(received[2].schema().fields().len(), 4);
+        assert!(!Arc::ptr_eq(&received[0].schema(), &received[1].schema()));
+    }
+
+    // A clean batch followed by a colliding schema change must still detect the
+    // collision when the schema cache is invalidated, without finishing the sink.
+    let colliding_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new(RUN_ID_COLUMN, DataType::Utf8, false),
+    ]));
+    let colliding_batch = RecordBatch::try_new(
+        colliding_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![2])),
+            Arc::new(StringArray::from(vec![Some("bob")])),
+            Arc::new(StringArray::from(vec!["oops"])),
+        ],
+    )
+    .unwrap();
+    let source2 = FakeSource::new(
+        source_schema(),
+        vec![make_batch(&[1], &[Some("alice")]), colliding_batch],
+    );
+    let (sink2, sink_state2) = FakeSink::new();
+
+    let err = Pipeline::new(Box::new(source2), Box::new(sink2), config)
+        .run()
+        .await
+        .expect_err("colliding batch schema change must fail pipeline");
+
+    assert!(
+        matches!(err, Error::SchemaCollision { ref column } if column == RUN_ID_COLUMN),
+        "expected Error::SchemaCollision for '{RUN_ID_COLUMN}', got {err:?}"
+    );
+    assert_eq!(sink_state2.received.lock().unwrap().len(), 1);
+    assert!(!sink_state2.finished.load(Ordering::SeqCst));
 }
