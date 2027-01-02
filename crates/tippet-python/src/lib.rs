@@ -4,6 +4,7 @@ mod error;
 mod logging;
 mod parquet;
 mod pipeline;
+mod postgres;
 mod source;
 mod state;
 
@@ -15,6 +16,7 @@ fn _tippet(m: &Bound<'_, PyModule>) -> PyResult<()> {
     logging::register(m)?;
     parquet::register(m)?;
     pipeline::register(m)?;
+    postgres::register(m)?;
     state::register(m)?;
     logging::maybe_init_from_env();
     Ok(())
