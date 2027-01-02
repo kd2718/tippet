@@ -40,10 +40,6 @@ impl PySourceAdapter {
         })
     }
 
-    pub fn static_schema(&self) -> Option<&SchemaRef> {
-        self.cached_schema.as_ref()
-    }
-
     pub fn cleanup_handle(&self) -> AsyncCleanupHandle {
         self.cleanup.clone()
     }

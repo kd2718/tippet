@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use pyo3::prelude::*;
 use tippet_core::{
-    DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, Error as CoreError, ExtractionMetadataConfig,
-    Pipeline as CorePipeline, PipelineConfig, StateStore,
+    DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, ExtractionMetadataConfig, Pipeline as CorePipeline,
+    PipelineConfig, StateStore,
 };
 use tippet_parquet::ParquetSink;
 use tokio::runtime::Runtime;
@@ -155,20 +155,12 @@ impl PyPipeline {
         self.validate_static_config(py)?;
         let source_bound = self.source.bind(py);
         let adapter = PySourceAdapter::prepare(py, source_bound)?;
-
-        if let Some(schema) = adapter.static_schema() {
-            self.config
-                .extraction_metadata
-                .check_schema(schema.as_ref())
-                .map_err(|err| core_err_to_py_err(py, err))?;
-            self.config
-                .state
-                .check_schema(schema.as_ref())
-                .map_err(|err| core_err_to_py_err(py, err))?;
-            Ok(Some(schema.fields().len()))
-        } else {
-            Ok(None)
-        }
+        let config = self.config.clone();
+        let rt = runtime()?;
+        let schema = py
+            .detach(move || rt.block_on(config.validate_source(&adapter)))
+            .map_err(|err| core_err_to_py_err(py, err))?;
+        Ok(schema.map(|s| s.fields().len()))
     }
 
     /// Run the **Pipeline** synchronously while releasing the GIL for Rust execution.
@@ -232,24 +224,7 @@ impl PyPipeline {
 
 impl PyPipeline {
     fn validate_static_config(&self, py: Python<'_>) -> PyResult<()> {
-        if self.config.batch_size == 0 {
-            return Err(core_err_to_py_err(
-                py,
-                CoreError::config("batch_size must be greater than 0"),
-            ));
-        }
-        if self.config.buffer_size == 0 {
-            return Err(core_err_to_py_err(
-                py,
-                CoreError::config("buffer_size must be greater than 0"),
-            ));
-        }
         self.config
-            .extraction_metadata
-            .validate()
-            .map_err(|err| core_err_to_py_err(py, err))?;
-        self.config
-            .state
             .validate()
             .map_err(|err| core_err_to_py_err(py, err))?;
         self.sink

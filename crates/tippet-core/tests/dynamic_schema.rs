@@ -791,7 +791,211 @@ async fn dynamic_source_with_extraction_metadata_and_cursor_column_decorates_and
     let cursor = summary.cursor.expect("cursor should be committed");
     assert_eq!(cursor.pipeline_id, "dynamic_orders");
     assert_eq!(cursor.cursor_value, Some(json!(42)));
+    {
+        let received = sink_state.received.lock().unwrap();
+        let ts_col = received[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(ts_col.value(0), cursor.last_extracted_at.timestamp_micros());
+    }
 
     let store = FileStateStore::new(&state_path);
     assert_eq!(store.get("dynamic_orders").await.unwrap(), Some(cursor));
+}
+
+#[tokio::test]
+async fn dynamic_source_reuses_cached_metadata_output_schema_and_rebuilds_on_schema_change() {
+    let schema_a = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let make_a = |id: i64, name: &str| {
+        RecordBatch::try_new(
+            Arc::clone(&schema_a),
+            vec![
+                Arc::new(Int64Array::from(vec![id])),
+                Arc::new(StringArray::from(vec![Some(name)])),
+            ],
+        )
+        .unwrap()
+    };
+
+    let schema_b_meta = std::collections::HashMap::from([("version".to_string(), "2".to_string())]);
+    let schema_b = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("extra", DataType::Utf8, true),
+        ],
+        schema_b_meta.clone(),
+    ));
+    let make_b = |id: i64, name: &str, extra: &str| {
+        RecordBatch::try_new(
+            Arc::clone(&schema_b),
+            vec![
+                Arc::new(Int64Array::from(vec![id])),
+                Arc::new(StringArray::from(vec![Some(name)])),
+                Arc::new(StringArray::from(vec![Some(extra)])),
+            ],
+        )
+        .unwrap()
+    };
+
+    let schema_c_meta = std::collections::HashMap::from([("version".to_string(), "3".to_string())]);
+    let schema_c = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("extra", DataType::Utf8, true),
+        ],
+        schema_c_meta.clone(),
+    ));
+    let batch_c = RecordBatch::try_new(
+        Arc::clone(&schema_c),
+        vec![
+            Arc::new(Int64Array::from(vec![5])),
+            Arc::new(StringArray::from(vec![Some("e")])),
+            Arc::new(StringArray::from(vec![Some("z")])),
+        ],
+    )
+    .unwrap();
+
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        ..Default::default()
+    };
+    let source = DynamicSource::new(vec![
+        make_a(1, "a"),
+        make_a(2, "b"),
+        make_b(3, "c", "x"),
+        make_b(4, "d", "y"),
+        batch_c,
+    ]);
+    let (sink, sink_state) = FakeSink::new();
+
+    Pipeline::new(Box::new(source), Box::new(sink), config)
+        .run()
+        .await
+        .expect("dynamic pipeline with schema evolution should succeed");
+
+    let received = sink_state.received.lock().unwrap();
+    assert_eq!(received.len(), 5);
+
+    assert!(Arc::ptr_eq(&received[0].schema(), &received[1].schema()));
+    assert!(!Arc::ptr_eq(&received[1].schema(), &received[2].schema()));
+    assert!(Arc::ptr_eq(&received[2].schema(), &received[3].schema()));
+    // Identical fields with different schema metadata must still invalidate cache
+    assert!(!Arc::ptr_eq(&received[3].schema(), &received[4].schema()));
+
+    let out_b_schema = received[2].schema();
+    assert_eq!(out_b_schema.metadata(), &schema_b_meta);
+    assert_eq!(received[4].schema().metadata(), &schema_c_meta);
+    let field_names: Vec<&str> = out_b_schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(
+        field_names,
+        vec!["id", "name", "extra", EXTRACTED_AT_COLUMN, RUN_ID_COLUMN]
+    );
+}
+
+#[tokio::test]
+async fn dynamic_source_re_resolves_cursor_column_index_when_schema_reorders_columns() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("state.json");
+
+    let schema_1 = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let batch_1 = RecordBatch::try_new(
+        schema_1,
+        vec![
+            Arc::new(Int64Array::from(vec![10])),
+            Arc::new(StringArray::from(vec![Some("a")])),
+        ],
+    )
+    .unwrap();
+
+    // `id` moves from index 0 to index 1 in the second batch
+    let schema_2 = Arc::new(Schema::new(vec![
+        Field::new("prefix", DataType::Utf8, true),
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let batch_2 = RecordBatch::try_new(
+        schema_2,
+        vec![
+            Arc::new(StringArray::from(vec![Some("p")])),
+            Arc::new(Int64Array::from(vec![99])),
+            Arc::new(StringArray::from(vec![Some("b")])),
+        ],
+    )
+    .unwrap();
+
+    let config = PipelineConfig {
+        state: StateConfig::enabled("dynamic_orders")
+            .with_cursor_column("id")
+            .with_file_path(&state_path),
+        ..Default::default()
+    };
+    let source = DynamicSource::new(vec![batch_1, batch_2]);
+    let (sink, sink_state) = FakeSink::new();
+
+    let summary = Pipeline::new(Box::new(source), Box::new(sink), config)
+        .run()
+        .await
+        .expect("reordered cursor column should still succeed");
+
+    assert!(sink_state.finished.load(Ordering::SeqCst));
+    let cursor = summary.cursor.expect("cursor should be committed");
+    assert_eq!(cursor.cursor_value, Some(json!(99)));
+}
+
+#[tokio::test]
+async fn dynamic_source_later_batch_schema_drift_prefers_metadata_collision_over_cursor_error() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("state.json");
+    let valid_batch = make_batch(&[1], &[Some("alice")]);
+
+    // Drops `id` cursor column AND introduces `_tippet_run_id` collision
+    let colliding_drift_schema = Arc::new(Schema::new(vec![
+        Field::new("name", DataType::Utf8, true),
+        Field::new(RUN_ID_COLUMN, DataType::Utf8, false),
+    ]));
+    let colliding_drift_batch = RecordBatch::try_new(
+        colliding_drift_schema,
+        vec![
+            Arc::new(StringArray::from(vec![Some("bob")])),
+            Arc::new(StringArray::from(vec!["oops"])),
+        ],
+    )
+    .unwrap();
+
+    let source = DynamicSource::new(vec![valid_batch, colliding_drift_batch]);
+    let (sink, sink_state) = FakeSink::new();
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        state: StateConfig::enabled("dynamic_orders")
+            .with_cursor_column("id")
+            .with_file_path(&state_path),
+        ..Default::default()
+    };
+
+    let err = Pipeline::new(Box::new(source), Box::new(sink), config)
+        .run()
+        .await
+        .expect_err("later-batch collision must fail pipeline");
+
+    assert!(
+        matches!(err, Error::SchemaCollision { ref column } if column == RUN_ID_COLUMN),
+        "expected Error::SchemaCollision for '{RUN_ID_COLUMN}', got {err:?}"
+    );
+    assert!(!sink_state.finished.load(Ordering::SeqCst));
+    let store = FileStateStore::new(&state_path);
+    assert_eq!(store.get("dynamic_orders").await.unwrap(), None);
 }

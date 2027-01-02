@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
-use tippet_core::{
-    Cursor, FileStateStore, Pipeline, PipelineConfig, StateStore, validate_cursor_column,
-};
+use tippet_core::{Cursor, FileStateStore, Pipeline, PipelineConfig, StateStore};
 
 use crate::config::{ResolvedPipeline, ResolvedStateBackend, TippetConfig, filter_pipelines};
 use crate::error::CliError;
@@ -116,6 +114,15 @@ struct PreparedPipeline {
     state_store: Option<Arc<dyn StateStore>>,
 }
 
+fn core_pipeline_config(pipeline: &ResolvedPipeline) -> PipelineConfig {
+    PipelineConfig {
+        batch_size: pipeline.batch_size,
+        buffer_size: pipeline.buffer_size,
+        extraction_metadata: pipeline.extraction_metadata.clone(),
+        state: pipeline.state.to_core_config(),
+    }
+}
+
 /// Validate all static connector, sink, source, and Extraction Metadata configuration
 /// upfront before any state store is initialized or any **Pipeline** runs.
 fn validate_pipelines(
@@ -125,8 +132,7 @@ fn validate_pipelines(
 ) -> Result<(), CliError> {
     for pipeline in pipelines {
         let name = &pipeline.name;
-        pipeline
-            .extraction_metadata
+        core_pipeline_config(pipeline)
             .validate()
             .map_err(|err| map_pipeline_error(name, CliError::config(err.to_string())))?;
         let sink_factory = registry.get(&pipeline.sink.connector_type)?;
@@ -196,12 +202,7 @@ fn build_prepared_pipeline(
         None
     };
 
-    let config = PipelineConfig {
-        batch_size: pipeline.batch_size,
-        buffer_size: pipeline.buffer_size,
-        extraction_metadata: pipeline.extraction_metadata,
-        state: pipeline.state.to_core_config(),
-    };
+    let config = core_pipeline_config(&pipeline);
 
     Ok(PreparedPipeline {
         name,
@@ -285,7 +286,8 @@ async fn execute_dry_run(
     run_start: Instant,
 ) -> Result<RunReport, CliError> {
     // Validate referenced state-store and sink connections without mutating state or writing files.
-    // (Source connections are exercised directly via `source.schema().await` below.)
+    // (Static-schema source connections are exercised via `PipelineConfig::validate_source` below,
+    // which respects `Source::has_static_schema()`.)
     let mut checked_conns = HashSet::new();
     for pipeline in &pipelines {
         let state_conn = match &pipeline.state.backend {
@@ -322,27 +324,12 @@ async fn execute_dry_run(
                     return Box::pin(std::future::ready(failed_outcome(name, Duration::ZERO, msg)));
                 }
             };
-            let meta = pipeline.extraction_metadata;
-            let cursor_col = pipeline.state.cursor_column;
+            let pipeline_config = core_pipeline_config(&pipeline);
             Box::pin(async move {
                 let start = Instant::now();
-                match source.schema().await {
+                match pipeline_config.validate_source(source.as_ref()).await {
                     Ok(schema) => {
-                        if let Some(ref col) = cursor_col
-                            && let Err(err) = validate_cursor_column(col, schema.as_ref())
-                        {
-                            let msg = err.to_string();
-                            let elapsed = start.elapsed();
-                            tracing::error!(pipeline = %name, dry_run = true, error = %msg, "pipeline validation failed");
-                            return failed_outcome(name, elapsed, msg);
-                        }
-                        if let Err(err) = meta.check_schema(schema.as_ref()) {
-                            let msg = err.to_string();
-                            let elapsed = start.elapsed();
-                            tracing::error!(pipeline = %name, dry_run = true, error = %msg, "pipeline validation failed");
-                            return failed_outcome(name, elapsed, msg);
-                        }
-                        let columns = schema.fields().len();
+                        let columns = schema.map(|s| s.fields().len());
                         let elapsed = start.elapsed();
                         tracing::info!(
                             pipeline = %name,
@@ -360,7 +347,7 @@ async fn execute_dry_run(
                             bytes_written: 0,
                             elapsed,
                             cursor: None,
-                            columns: Some(columns),
+                            columns,
                             error: None,
                         }
                     }
