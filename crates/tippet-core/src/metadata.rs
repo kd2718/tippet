@@ -172,10 +172,10 @@ impl MetadataDecorator {
         }))
     }
 
-    /// Return the augmented output schema for `source_schema`, reusing the
-    /// per-run cached `SchemaRef` when `source_schema` matches the last seen
-    /// schema (by pointer identity or value equality).
-    pub(crate) fn output_schema(&mut self, source_schema: &SchemaRef) -> Result<SchemaRef> {
+    /// Validate `source_schema` against column collisions, compute and cache
+    /// the augmented output `SchemaRef` when `source_schema` changes (compared
+    /// by pointer identity or value equality), and return the cached `SchemaRef`.
+    pub(crate) fn prepare_output_schema(&mut self, source_schema: &SchemaRef) -> Result<SchemaRef> {
         if let Some((cached_src, cached_out)) = &self.cached_schema
             && (Arc::ptr_eq(cached_src, source_schema) || cached_src == source_schema)
         {

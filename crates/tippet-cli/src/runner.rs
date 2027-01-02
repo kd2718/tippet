@@ -114,15 +114,6 @@ struct PreparedPipeline {
     state_store: Option<Arc<dyn StateStore>>,
 }
 
-fn to_pipeline_config(pipeline: &ResolvedPipeline) -> PipelineConfig {
-    PipelineConfig {
-        batch_size: pipeline.batch_size,
-        buffer_size: pipeline.buffer_size,
-        extraction_metadata: pipeline.extraction_metadata.clone(),
-        state: pipeline.state.to_core_config(),
-    }
-}
-
 /// Validate all static connector, sink, source, and **Pipeline** configuration
 /// upfront before any state store is initialized or any **Pipeline** runs.
 fn validate_pipelines(
@@ -132,7 +123,8 @@ fn validate_pipelines(
 ) -> Result<(), CliError> {
     for pipeline in pipelines {
         let name = &pipeline.name;
-        to_pipeline_config(pipeline)
+        pipeline
+            .to_pipeline_config()
             .validate()
             .map_err(|err| map_pipeline_error(name, CliError::config(err.to_string())))?;
         let sink_factory = registry.get(&pipeline.sink.connector_type)?;
@@ -202,7 +194,7 @@ fn build_prepared_pipeline(
         None
     };
 
-    let config = to_pipeline_config(&pipeline);
+    let config = pipeline.to_pipeline_config();
 
     Ok(PreparedPipeline {
         name,
@@ -323,7 +315,7 @@ async fn execute_dry_run(
                     return Box::pin(std::future::ready(failed_outcome(name, Duration::ZERO, msg)));
                 }
             };
-            let pipeline_config = to_pipeline_config(&pipeline);
+            let pipeline_config = pipeline.to_pipeline_config();
             Box::pin(async move {
                 let start = Instant::now();
                 match pipeline_config.validate_source(source.as_ref()).await {

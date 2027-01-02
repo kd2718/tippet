@@ -56,7 +56,7 @@ impl PipelineConfig {
 
     /// Validate **Extraction Metadata** collisions and active `state.cursor_column`
     /// rules against `schema` in canonical precedence order (metadata first).
-    pub fn validate_schema(&self, schema: &Schema) -> Result<()> {
+    fn validate_schema(&self, schema: &Schema) -> Result<()> {
         self.extraction_metadata.check_schema(schema)?;
         self.state.check_schema(schema)?;
         Ok(())
@@ -179,7 +179,7 @@ impl Pipeline {
             if decorator.is_some() || cursor_column.is_some() {
                 let schema = self.source.schema().await?;
                 if let Some(ref mut dec) = decorator {
-                    let _ = dec.output_schema(&schema)?;
+                    dec.prepare_output_schema(&schema)?;
                 }
                 match cursor_column {
                     Some(col) => Some(CursorTracker::new(col, schema.as_ref())?),
@@ -229,21 +229,21 @@ impl Pipeline {
         while let Some(batch) = rx.recv().await {
             let batch_rows = batch.num_rows() as u64;
             let result = async {
-                let output_schema = match decorator.as_mut() {
-                    Some(dec) => Some(dec.output_schema(&batch.schema())?),
+                let prepared = match decorator.as_mut() {
+                    Some(dec) => {
+                        let output_schema = dec.prepare_output_schema(&batch.schema())?;
+                        Some((&*dec, output_schema))
+                    }
                     None => None,
                 };
                 if let Some(ref mut tracker) = cursor_tracker {
                     tracker.observe_batch(&batch)?;
                 }
-                match (&decorator, output_schema) {
-                    (Some(dec), Some(schema)) => {
-                        self.sink
-                            .write_batch(dec.decorate_with_schema(batch, schema)?)
-                            .await
-                    }
-                    _ => self.sink.write_batch(batch).await,
-                }
+                let batch = match prepared {
+                    Some((dec, schema)) => dec.decorate_with_schema(batch, schema)?,
+                    None => batch,
+                };
+                self.sink.write_batch(batch).await
             }
             .await;
             if let Err(err) = result {
