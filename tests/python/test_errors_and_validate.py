@@ -233,3 +233,45 @@ tippet.Pipeline(src, tippet.ParquetSink({str(tmp_path / 'env.parquet')!r})).run(
         env=env,
     )
     assert "pipeline succeeded" in result.stderr
+
+
+def test_validate_prefers_schema_collision_over_cursor_error(tmp_path: Path) -> None:
+    schema = pa.schema([("id", pa.int64()), ("_tippet_run_id", pa.string())])
+
+    @tippet.source(schema=schema)
+    def colliding_src():
+        yield pa.record_batch({"id": [1], "_tippet_run_id": ["x"]}, schema=schema)
+
+    out = tmp_path / "out.parquet"
+    pipeline = tippet.Pipeline(
+        colliding_src,
+        tippet.ParquetSink(out),
+        extraction_metadata=tippet.ExtractionMetadata(),
+        state=tippet.StateConfig(pipeline_id="p", cursor_column="missing"),
+    )
+
+    with pytest.raises(tippet.SchemaError, match="_tippet_run_id"):
+        pipeline.validate()
+    assert not out.exists()
+
+
+def test_validate_rejects_invalid_static_config_before_calling_source_schema(
+    tmp_path: Path,
+) -> None:
+    class GuardedSchemaSource(tippet.Source):
+        def schema(self):
+            raise AssertionError("schema must not be called")
+
+        def extract(self, options: tippet.ExtractOptions):
+            yield pa.record_batch({"id": [1]})
+
+    good_sink = tippet.ParquetSink(tmp_path / "ok.parquet")
+    with pytest.raises(tippet.ConfigError):
+        tippet.Pipeline(GuardedSchemaSource(), good_sink, batch_size=0).validate()
+
+    @tippet.source
+    def dynamic_src():
+        yield pa.record_batch({"id": [1]})
+
+    with pytest.raises(tippet.ConfigError):
+        tippet.Pipeline(dynamic_src, good_sink, buffer_size=0).validate()

@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use arrow_array::{
     Array, Date32Array, Date64Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
@@ -6,7 +7,7 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow_schema::{DataType, Schema, TimeUnit};
+use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -374,6 +375,7 @@ pub fn validate_cursor_column(column: &str, schema: &Schema) -> Result<()> {
 }
 
 struct ResolvedCursor {
+    column_index: usize,
     data_type: DataType,
     cursor_type: CursorType,
 }
@@ -392,6 +394,7 @@ impl ResolvedCursor {
             ))
         })?;
         Ok(Self {
+            column_index: idx,
             data_type,
             cursor_type,
         })
@@ -421,6 +424,7 @@ enum TrackerState {
     },
     Initialized {
         resolved: ResolvedCursor,
+        cached_schema: SchemaRef,
         prior: Option<(Value, CursorScalar)>,
         observed_max: Option<CursorScalar>,
     },
@@ -434,13 +438,14 @@ pub(crate) struct CursorTracker {
 }
 
 impl CursorTracker {
-    pub(crate) fn new(column: String, schema: &Schema) -> Result<Self> {
-        let resolved = ResolvedCursor::from_schema(&column, schema)?;
+    pub(crate) fn new(column: String, schema: &SchemaRef) -> Result<Self> {
+        let resolved = ResolvedCursor::from_schema(&column, schema.as_ref())?;
 
         Ok(Self {
             column,
             state: TrackerState::Initialized {
                 resolved,
+                cached_schema: Arc::clone(schema),
                 prior: None,
                 observed_max: None,
             },
@@ -470,12 +475,13 @@ impl CursorTracker {
     }
 
     pub(crate) fn observe_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        let schema = batch.schema();
+        let schema = batch.schema_ref();
         if let TrackerState::Pending { prior } = &self.state {
             let resolved = ResolvedCursor::from_schema(&self.column, schema.as_ref())?;
             let parsed_prior = resolved.parse_prior(&self.column, prior.as_ref())?;
             self.state = TrackerState::Initialized {
                 resolved,
+                cached_schema: Arc::clone(schema),
                 prior: parsed_prior,
                 observed_max: None,
             };
@@ -483,6 +489,7 @@ impl CursorTracker {
 
         let TrackerState::Initialized {
             resolved,
+            cached_schema,
             observed_max,
             ..
         } = &mut self.state
@@ -490,22 +497,28 @@ impl CursorTracker {
             unreachable!("CursorTracker must be initialized before observing a batch");
         };
 
-        let idx = schema.index_of(&self.column).map_err(|_| {
-            Error::config(format!(
-                "cursor_column '{}' not found in batch schema",
-                self.column
-            ))
-        })?;
-        let col = batch.column(idx);
-        if col.data_type() != &resolved.data_type {
-            return Err(Error::config(format!(
-                "cursor_column '{}' data type changed from {} to {}",
-                self.column,
-                resolved.data_type,
-                col.data_type()
-            )));
-        }
+        let idx = if Arc::ptr_eq(cached_schema, schema) {
+            resolved.column_index
+        } else {
+            let idx = schema.index_of(&self.column).map_err(|_| {
+                Error::config(format!(
+                    "cursor_column '{}' not found in batch schema",
+                    self.column
+                ))
+            })?;
+            let col_type = schema.field(idx).data_type();
+            if col_type != &resolved.data_type {
+                return Err(Error::config(format!(
+                    "cursor_column '{}' data type changed from {} to {}",
+                    self.column, resolved.data_type, col_type
+                )));
+            }
+            resolved.column_index = idx;
+            *cached_schema = Arc::clone(schema);
+            idx
+        };
 
+        let col = batch.column(idx);
         if let Some(batch_max) = resolved.cursor_type.max_in_array(col.as_ref())? {
             let should_replace = match observed_max {
                 Some(current) => {

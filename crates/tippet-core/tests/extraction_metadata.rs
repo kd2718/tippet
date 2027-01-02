@@ -494,3 +494,58 @@ async fn batch_schema_collision_not_in_advertised_schema_still_fails_before_writ
     assert!(sink_state.received.lock().unwrap().is_empty());
     assert!(!sink_state.finished.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn metadata_decorator_reuses_cached_output_schema_across_identical_batches() {
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        ..Default::default()
+    };
+
+    // 1. Batches sharing the exact same SchemaRef pointer
+    let shared = source_schema();
+    let b1 = make_batch(&[1], &[Some("a")]);
+    let b2 = make_batch(&[2], &[Some("b")]);
+    let b3 = make_batch(&[3], &[Some("c")]);
+    let source1 = FakeSource::new(shared, vec![b1, b2, b3]);
+    let (sink1, sink_state1) = FakeSink::new();
+    Pipeline::new(Box::new(source1), Box::new(sink1), config.clone())
+        .run()
+        .await
+        .expect("pipeline with shared schema should succeed");
+    {
+        let received = sink_state1.received.lock().unwrap();
+        assert_eq!(received.len(), 3);
+        assert!(Arc::ptr_eq(&received[0].schema(), &received[1].schema()));
+        assert!(Arc::ptr_eq(&received[1].schema(), &received[2].schema()));
+    }
+
+    // 2. Batches with distinct but structurally equal SchemaRef allocations
+    let fresh_batch = |id: i64, name: &str| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![id])),
+                Arc::new(StringArray::from(vec![Some(name)])),
+            ],
+        )
+        .unwrap()
+    };
+    let fb1 = fresh_batch(1, "a");
+    let fb2 = fresh_batch(2, "b");
+    let fb3 = fresh_batch(3, "c");
+    assert!(!Arc::ptr_eq(&fb1.schema(), &fb2.schema()));
+    let source2 = FakeSource::new(source_schema(), vec![fb1, fb2, fb3]);
+    let (sink2, sink_state2) = FakeSink::new();
+    Pipeline::new(Box::new(source2), Box::new(sink2), config)
+        .run()
+        .await
+        .expect("pipeline with structurally equal schemas should succeed");
+    let received2 = sink_state2.received.lock().unwrap();
+    assert_eq!(received2.len(), 3);
+    assert!(Arc::ptr_eq(&received2[0].schema(), &received2[1].schema()));
+    assert!(Arc::ptr_eq(&received2[1].schema(), &received2[2].schema()));
+}
