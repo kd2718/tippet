@@ -8,7 +8,7 @@ use std::time::Duration;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use chrono::Utc;
-use common::{DropGuard, FakeSink, SinkState, SpyStateStore, TestError};
+use common::{DropGuard, FakeSink, SinkState, TestError};
 use futures_util::stream;
 use serde_json::json;
 use tippet_core::{
@@ -618,16 +618,16 @@ fn pipeline_config_validate_checks_bounds_metadata_and_state() {
     }
 }
 
-#[test]
-fn pipeline_config_check_schema_enforces_metadata_before_cursor() {
-    let colliding_schema = Schema::new(vec![
+#[tokio::test]
+async fn pipeline_config_validate_source_enforces_metadata_before_cursor() {
+    let colliding_schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new(RUN_ID_COLUMN, DataType::Utf8, true),
-    ]);
-    let clean_schema = Schema::new(vec![
+    ]));
+    let clean_schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("flag", DataType::Boolean, false),
-    ]);
+    ]));
 
     // Collision + missing cursor_column -> SchemaCollision takes precedence
     let both_bad_missing = PipelineConfig {
@@ -635,8 +635,9 @@ fn pipeline_config_check_schema_enforces_metadata_before_cursor() {
         state: StateConfig::enabled("orders").with_cursor_column("missing"),
         ..Default::default()
     };
+    let (src, _, _) = TrackingValidationSource::static_with(Arc::clone(&colliding_schema));
     assert!(matches!(
-        both_bad_missing.check_schema(&colliding_schema),
+        both_bad_missing.validate_source(&src).await,
         Err(Error::SchemaCollision { ref column }) if column == RUN_ID_COLUMN
     ));
 
@@ -646,12 +647,13 @@ fn pipeline_config_check_schema_enforces_metadata_before_cursor() {
         state: StateConfig::enabled("orders").with_cursor_column("id"),
         ..Default::default()
     };
-    let colliding_bool_schema = Schema::new(vec![
+    let colliding_bool_schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Boolean, false),
         Field::new(RUN_ID_COLUMN, DataType::Utf8, true),
-    ]);
+    ]));
+    let (src, _, _) = TrackingValidationSource::static_with(colliding_bool_schema);
     assert!(matches!(
-        both_bad_type.check_schema(&colliding_bool_schema),
+        both_bad_type.validate_source(&src).await,
         Err(Error::SchemaCollision { ref column }) if column == RUN_ID_COLUMN
     ));
 
@@ -661,8 +663,9 @@ fn pipeline_config_check_schema_enforces_metadata_before_cursor() {
         state: StateConfig::enabled("orders").with_cursor_column("missing"),
         ..Default::default()
     };
+    let (src, _, _) = TrackingValidationSource::static_with(Arc::clone(&clean_schema));
     assert!(matches!(
-        missing_cursor.check_schema(&clean_schema),
+        missing_cursor.validate_source(&src).await,
         Err(Error::Config(_))
     ));
 
@@ -671,8 +674,9 @@ fn pipeline_config_check_schema_enforces_metadata_before_cursor() {
         state: StateConfig::enabled("orders").with_cursor_column("flag"),
         ..Default::default()
     };
+    let (src, _, _) = TrackingValidationSource::static_with(Arc::clone(&clean_schema));
     assert!(matches!(
-        unsupported_cursor.check_schema(&clean_schema),
+        unsupported_cursor.validate_source(&src).await,
         Err(Error::Config(_))
     ));
 
@@ -682,10 +686,18 @@ fn pipeline_config_check_schema_enforces_metadata_before_cursor() {
         state: StateConfig::enabled("orders").with_cursor_column("id"),
         ..Default::default()
     };
-    assert!(valid.check_schema(&clean_schema).is_ok());
+    let (src, _, _) = TrackingValidationSource::static_with(Arc::clone(&clean_schema));
+    assert_eq!(
+        valid.validate_source(&src).await.unwrap(),
+        Some(Arc::clone(&clean_schema))
+    );
 
     // Inactive metadata and state ignore colliding/missing columns
-    assert!(PipelineConfig::default().check_schema(&colliding_schema).is_ok());
+    let (src, _, _) = TrackingValidationSource::static_with(Arc::clone(&colliding_schema));
+    assert_eq!(
+        PipelineConfig::default().validate_source(&src).await.unwrap(),
+        Some(colliding_schema)
+    );
     let inactive_with_bad_fields = PipelineConfig {
         extraction_metadata: ExtractionMetadataConfig {
             enabled: false,
@@ -695,7 +707,14 @@ fn pipeline_config_check_schema_enforces_metadata_before_cursor() {
         state: StateConfig::none().with_cursor_column("missing"),
         ..Default::default()
     };
-    assert!(inactive_with_bad_fields.check_schema(&clean_schema).is_ok());
+    let (src, _, _) = TrackingValidationSource::static_with(Arc::clone(&clean_schema));
+    assert_eq!(
+        inactive_with_bad_fields
+            .validate_source(&src)
+            .await
+            .unwrap(),
+        Some(clean_schema)
+    );
 }
 
 struct TrackingValidationSource {
@@ -752,21 +771,17 @@ impl Source for TrackingValidationSource {
 }
 
 #[tokio::test]
-async fn validate_source_and_pipeline_validate_handle_static_and_dynamic_sources() {
+async fn validate_source_handles_static_and_dynamic_sources() {
     // 1. Static source with default config (metadata & cursor disabled)
     let (src1, schema_calls1, extract_calls1) =
         TrackingValidationSource::static_with(test_schema());
-    let (sink1, sink_state1) = FakeSink::new();
-    let spy1 = Arc::new(SpyStateStore::default());
-    let p1 = Pipeline::new(Box::new(src1), Box::new(sink1), PipelineConfig::default())
-        .with_state_store(Arc::clone(&spy1) as Arc<dyn StateStore>);
-    let out1 = p1.validate().await.expect("static default validate should succeed");
+    let out1 = PipelineConfig::default()
+        .validate_source(&src1)
+        .await
+        .expect("static default validate_source should succeed");
     assert_eq!(out1, Some(test_schema()));
     assert_eq!(schema_calls1.load(Ordering::SeqCst), 1);
     assert_eq!(extract_calls1.load(Ordering::SeqCst), 0);
-    assert!(!sink_state1.finished.load(Ordering::SeqCst));
-    assert_eq!(spy1.get_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(spy1.set_calls.load(Ordering::SeqCst), 0);
 
     // 2. Static source with active metadata & cursor via validate_source
     let active_cfg = PipelineConfig {
@@ -822,21 +837,9 @@ async fn validate_source_and_pipeline_validate_handle_static_and_dynamic_sources
 
     // 5. Dynamic source skips schema() and extract() and returns Ok(None)
     let (dyn_src, dyn_schema_calls, dyn_extract_calls) = TrackingValidationSource::dynamic();
-    let (dyn_sink, dyn_sink_state) = FakeSink::new();
-    let dyn_pipeline = Pipeline::new(Box::new(dyn_src), Box::new(dyn_sink), active_cfg.clone());
-    let dyn_out = dyn_pipeline
-        .validate()
-        .await
-        .expect("dynamic validate should succeed");
-    assert_eq!(dyn_out, None);
+    assert_eq!(active_cfg.validate_source(&dyn_src).await.unwrap(), None);
     assert_eq!(dyn_schema_calls.load(Ordering::SeqCst), 0);
     assert_eq!(dyn_extract_calls.load(Ordering::SeqCst), 0);
-    assert!(!dyn_sink_state.finished.load(Ordering::SeqCst));
-
-    let (dyn_src2, dyn_schema_calls2, dyn_extract_calls2) = TrackingValidationSource::dynamic();
-    assert_eq!(active_cfg.validate_source(&dyn_src2).await.unwrap(), None);
-    assert_eq!(dyn_schema_calls2.load(Ordering::SeqCst), 0);
-    assert_eq!(dyn_extract_calls2.load(Ordering::SeqCst), 0);
 
     // 6. Dynamic source still rejects invalid static config
     let bad_dyn_buffer = PipelineConfig {

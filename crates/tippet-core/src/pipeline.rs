@@ -58,7 +58,7 @@ impl PipelineConfig {
     /// Validate a source `Schema` against configured **Extraction Metadata** and
     /// **Cursor** rules. Extraction Metadata collisions are checked before cursor
     /// validation so precedence is consistent across all hosts and run paths.
-    pub fn check_schema(&self, schema: &Schema) -> Result<()> {
+    fn check_schema(&self, schema: &Schema) -> Result<()> {
         self.extraction_metadata.check_schema(schema)?;
         self.state.check_schema(schema)?;
         Ok(())
@@ -168,8 +168,11 @@ impl BatchProcessor {
     fn process_batch(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
         // Check/resolve Extraction Metadata schema first so metadata collisions
         // always take precedence over cursor errors (including on schema drift).
-        let output_schema = match &mut self.decorator {
-            Some(dec) => Some(dec.resolve_output_schema(batch.schema_ref())?),
+        let prepared = match self.decorator.as_mut() {
+            Some(dec) => {
+                let output_schema = dec.resolve_output_schema(batch.schema_ref())?;
+                Some((&*dec, output_schema))
+            }
             None => None,
         };
         // Observe the raw, undecorated batch so metadata columns can never
@@ -177,9 +180,9 @@ impl BatchProcessor {
         if let Some(ref mut tracker) = self.cursor_tracker {
             tracker.observe_batch(&batch)?;
         }
-        match (&self.decorator, output_schema) {
-            (Some(dec), Some(schema)) => dec.decorate_batch_with_schema(batch, schema),
-            _ => Ok(batch),
+        match prepared {
+            Some((dec, schema)) => dec.decorate_batch_with_schema(batch, schema),
+            None => Ok(batch),
         }
     }
 
@@ -233,13 +236,6 @@ impl Pipeline {
             cursor_column: active.cursor_column.map(str::to_owned),
             store,
         }))
-    }
-
-    /// Validate static configuration and, when the **Source** declares a static
-    /// schema, verify its schema without extracting data, writing to the **Sink**,
-    /// or touching the **State Store**.
-    pub async fn validate(&self) -> Result<Option<SchemaRef>> {
-        self.config.validate_source(self.source.as_ref()).await
     }
 
     pub async fn run(mut self) -> Result<RunSummary> {

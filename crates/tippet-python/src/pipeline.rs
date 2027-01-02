@@ -155,10 +155,9 @@ impl PyPipeline {
         self.validate_static_config(py)?;
         let source_bound = self.source.bind(py);
         let adapter = PySourceAdapter::prepare(py, source_bound)?;
-        let config = self.config.clone();
         let rt = runtime()?;
         let schema = py
-            .detach(move || rt.block_on(config.validate_source(&adapter)))
+            .detach(|| rt.block_on(self.config.validate_source(&adapter)))
             .map_err(|err| core_err_to_py_err(py, err))?;
         Ok(schema.map(|s| s.fields().len()))
     }
