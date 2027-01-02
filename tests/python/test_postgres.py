@@ -249,7 +249,7 @@ def test_state_config_default_and_explicit_none_backend() -> None:
     with pytest.raises(tippet.ConfigError, match="None.*FileStateStore"):
         tippet.StateConfig(pipeline_id="orders", backend="invalid")
 
-    with pytest.raises(tippet.ConfigError, match="None.*FileStateStore"):
+    with pytest.raises(TypeError, match="None.*FileStateStore"):
         tippet.StateConfig(pipeline_id="orders", backend=123)
 
     with pytest.raises(TypeError, match="unexpected keyword argument"):
@@ -290,7 +290,7 @@ def test_pipeline_rejects_invalid_state_store_type(tmp_path: Path) -> None:
     def src():
         yield pa.record_batch({"id": [1]})
 
-    with pytest.raises(tippet.ConfigError):
+    with pytest.raises(TypeError):
         tippet.Pipeline(
             src,
             tippet.ParquetSink(tmp_path / "out.parquet"),

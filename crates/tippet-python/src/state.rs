@@ -128,27 +128,29 @@ impl PyCursor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StateBackendKind {
-    File,
-    None,
-    Postgres,
-}
-
-enum ExtractedStore {
+#[derive(Clone)]
+enum PyStateBackend {
     File {
         path: PathBuf,
-        store: Arc<dyn StateStore>,
+        store: Option<Arc<dyn StateStore>>,
     },
+    None,
     Postgres(Arc<dyn StateStore>),
 }
 
-impl ExtractedStore {
-    fn from_py(obj: &Bound<'_, PyAny>) -> Option<Self> {
+impl PyStateBackend {
+    fn default_file() -> Self {
+        Self::File {
+            path: PathBuf::from(DEFAULT_STATE_FILE_PATH),
+            store: None,
+        }
+    }
+
+    fn from_store_obj(obj: &Bound<'_, PyAny>) -> Option<Self> {
         if let Ok(file_store) = obj.extract::<PyRef<'_, PyFileStateStore>>() {
             return Some(Self::File {
                 path: file_store.store.path().to_path_buf(),
-                store: file_store.as_state_store(),
+                store: Some(file_store.as_state_store()),
             });
         }
         if let Ok(pg_store) = obj.extract::<PyRef<'_, PyPostgresStateStore>>() {
@@ -157,69 +159,18 @@ impl ExtractedStore {
         None
     }
 
-    fn into_state_store(self) -> Arc<dyn StateStore> {
-        match self {
-            Self::File { store, .. } | Self::Postgres(store) => store,
-        }
-    }
-}
-
-struct ParsedBackend {
-    backend: StateBackend,
-    kind: StateBackendKind,
-    store: Option<Arc<dyn StateStore>>,
-}
-
-impl ParsedBackend {
-    fn default_file() -> Self {
-        Self {
-            backend: StateBackend::default(),
-            kind: StateBackendKind::File,
-            store: None,
-        }
-    }
-
-    fn none() -> Self {
-        Self {
-            backend: StateBackend::None,
-            kind: StateBackendKind::None,
-            store: None,
-        }
-    }
-
-    fn postgres(store: Arc<dyn StateStore>) -> Self {
-        Self {
-            // Keep `StateConfig::is_active()` true; `CorePipeline::with_state_store`
-            // overrides the backend with the injected `PostgresStateStore`.
-            backend: StateBackend::default(),
-            kind: StateBackendKind::Postgres,
-            store: Some(store),
-        }
-    }
-
-    fn from_store(extracted: ExtractedStore) -> Self {
-        match extracted {
-            ExtractedStore::File { path, store } => Self {
-                backend: StateBackend::File { path },
-                kind: StateBackendKind::File,
-                store: Some(store),
-            },
-            ExtractedStore::Postgres(store) => Self::postgres(store),
-        }
-    }
-
     fn from_py_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let Some(obj) = obj else {
             return Ok(Self::default_file());
         };
         if obj.is_none() {
-            return Ok(Self::none());
+            return Ok(Self::None);
         }
 
         if let Ok(value) = obj.extract::<String>() {
             return match value.to_ascii_lowercase().as_str() {
                 "file" => Ok(Self::default_file()),
-                "none" => Ok(Self::none()),
+                "none" => Ok(Self::None),
                 "postgres" => Err(ConfigError::new_err(
                     "backend='postgres' requires a PostgresStateStore instance from PostgresConnection.state_store(...)",
                 )),
@@ -229,13 +180,37 @@ impl ParsedBackend {
             };
         }
 
-        ExtractedStore::from_py(obj)
-            .map(Self::from_store)
-            .ok_or_else(|| {
-                ConfigError::new_err(
-                    "invalid state backend; expected 'file', 'none', None, FileStateStore, or PostgresStateStore",
-                )
-            })
+        Self::from_store_obj(obj).ok_or_else(|| {
+            PyTypeError::new_err(
+                "invalid state backend; expected 'file', 'none', None, FileStateStore, or PostgresStateStore",
+            )
+        })
+    }
+
+    fn to_core_backend(&self) -> StateBackend {
+        match self {
+            Self::File { path, .. } => StateBackend::File { path: path.clone() },
+            Self::None => StateBackend::None,
+            // Keep `StateConfig::is_active()` true; `CorePipeline::with_state_store`
+            // overrides the backend with the injected `PostgresStateStore`.
+            Self::Postgres(_) => StateBackend::default(),
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::File { .. } => "file",
+            Self::None => "none",
+            Self::Postgres(_) => "postgres",
+        }
+    }
+
+    fn as_state_store(&self) -> Option<Arc<dyn StateStore>> {
+        match self {
+            Self::File { store, .. } => store.clone(),
+            Self::None => None,
+            Self::Postgres(store) => Some(Arc::clone(store)),
+        }
     }
 }
 
@@ -248,10 +223,11 @@ pub(crate) fn extract_state_store(
     if obj.is_none() {
         return Ok(None);
     }
-    ExtractedStore::from_py(obj)
-        .map(|extracted| Some(extracted.into_state_store()))
+    PyStateBackend::from_store_obj(obj)
+        .and_then(|backend| backend.as_state_store())
+        .map(Some)
         .ok_or_else(|| {
-            ConfigError::new_err(
+            PyTypeError::new_err(
                 "state_store must be a FileStateStore or PostgresStateStore instance",
             )
         })
@@ -281,13 +257,12 @@ pub(crate) fn load_cursor(
 #[derive(Clone)]
 pub struct PyStateConfig {
     pub(crate) config: StateConfig,
-    backend_kind: StateBackendKind,
-    store: Option<Arc<dyn StateStore>>,
+    backend: PyStateBackend,
 }
 
 impl PyStateConfig {
     pub(crate) fn as_state_store(&self) -> Option<Arc<dyn StateStore>> {
-        self.store.clone()
+        self.backend.as_state_store()
     }
 }
 
@@ -324,21 +299,17 @@ impl PyStateConfig {
                 }
             }
         }
-        let parsed = ParsedBackend::from_py_arg(backend_arg.as_ref())?;
+        let backend = PyStateBackend::from_py_arg(backend_arg.as_ref())?;
         let config = StateConfig {
             enabled,
             pipeline_id,
             cursor_column,
-            backend: parsed.backend,
+            backend: backend.to_core_backend(),
         };
         config
             .validate()
             .map_err(|err| core_err_to_py_err(py, err))?;
-        Ok(Self {
-            config,
-            backend_kind: parsed.kind,
-            store: parsed.store,
-        })
+        Ok(Self { config, backend })
     }
 
     #[getter]
@@ -358,11 +329,7 @@ impl PyStateConfig {
 
     #[getter]
     fn backend(&self) -> &'static str {
-        match self.backend_kind {
-            StateBackendKind::File => "file",
-            StateBackendKind::None => "none",
-            StateBackendKind::Postgres => "postgres",
-        }
+        self.backend.as_str()
     }
 
     fn __repr__(&self) -> String {

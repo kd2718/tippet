@@ -33,13 +33,6 @@ fn parse_unknown_types(value: &str) -> PyResult<UnknownTypePolicy> {
     }
 }
 
-fn unknown_types_str(policy: UnknownTypePolicy) -> &'static str {
-    match policy {
-        UnknownTypePolicy::Fail => "fail",
-        UnknownTypePolicy::Text => "text",
-    }
-}
-
 fn split_qualified_table(raw: &str) -> PyResult<(Option<&str>, &str)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -98,46 +91,6 @@ fn build_source_config(
     Ok(config.with_unknown_types(policy))
 }
 
-fn build_source(
-    py: Python<'_>,
-    connection: &PostgresConnection,
-    config: PostgresSourceConfig,
-) -> PyResult<PyPostgresSource> {
-    let source = connection
-        .source(config.clone())
-        .map_err(|err| pg_err_to_py_err(py, err))?;
-    Ok(PyPostgresSource { source, config })
-}
-
-fn build_state_store_config(
-    schema: Option<String>,
-    table: String,
-) -> PyResult<PostgresStateStoreConfig> {
-    let mut config = PostgresStateStoreConfig::new(table);
-    if let Some(s) = schema {
-        config = config.with_schema(s);
-    }
-    config.validate().map_err(pg_state_store_err_to_py_err)?;
-    Ok(config)
-}
-
-fn init_state_store(
-    py: Python<'_>,
-    connection: &PostgresConnection,
-    schema: Option<String>,
-    table: String,
-) -> PyResult<PyPostgresStateStore> {
-    let config = build_state_store_config(schema, table)?;
-    let rt = runtime()?;
-    let conn = connection.clone();
-    let store = py
-        .detach(move || rt.block_on(conn.state_store(config)))
-        .map_err(pg_state_store_err_to_py_err)?;
-    Ok(PyPostgresStateStore {
-        store: Arc::new(store),
-    })
-}
-
 /// Reusable, thread-safe PostgreSQL connection pool shared across **Pipelines**.
 #[pyclass(name = "PostgresConnection", frozen)]
 #[derive(Debug, Clone)]
@@ -192,7 +145,7 @@ impl PyPostgresConnection {
     ) -> PyResult<PyPostgresSource> {
         let policy = parse_unknown_types(unknown_types)?;
         let config = build_source_config(table, query, schema, cursor_column, policy)?;
-        build_source(py, &self.inner, config)
+        PyPostgresSource::from_config(py, &self.inner, config)
     }
 
     /// Expand a list of table identifiers (`"table"` or `"schema.table"`) into
@@ -237,7 +190,7 @@ impl PyPostgresConnection {
                 cursor_column.clone(),
                 policy,
             )?;
-            sources.push(build_source(py, &self.inner, config)?);
+            sources.push(PyPostgresSource::from_config(py, &self.inner, config)?);
         }
 
         Ok(sources)
@@ -252,7 +205,19 @@ impl PyPostgresConnection {
         schema: Option<String>,
         table: String,
     ) -> PyResult<PyPostgresStateStore> {
-        init_state_store(py, &self.inner, schema, table)
+        let mut config = PostgresStateStoreConfig::new(table);
+        if let Some(s) = schema {
+            config = config.with_schema(s);
+        }
+        config.validate().map_err(pg_state_store_err_to_py_err)?;
+        let rt = runtime()?;
+        let conn = self.inner.clone();
+        let store = py
+            .detach(move || rt.block_on(conn.state_store(config)))
+            .map_err(pg_state_store_err_to_py_err)?;
+        Ok(PyPostgresStateStore {
+            store: Arc::new(store),
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -266,6 +231,19 @@ impl PyPostgresConnection {
 pub struct PyPostgresSource {
     pub(crate) source: PostgresSource,
     config: PostgresSourceConfig,
+}
+
+impl PyPostgresSource {
+    fn from_config(
+        py: Python<'_>,
+        connection: &PostgresConnection,
+        config: PostgresSourceConfig,
+    ) -> PyResult<Self> {
+        let source = connection
+            .source(config.clone())
+            .map_err(|err| pg_err_to_py_err(py, err))?;
+        Ok(Self { source, config })
+    }
 }
 
 #[pymethods]
@@ -290,9 +268,7 @@ impl PyPostgresSource {
         cursor_column: Option<String>,
         unknown_types: &str,
     ) -> PyResult<Self> {
-        let policy = parse_unknown_types(unknown_types)?;
-        let config = build_source_config(table, query, schema, cursor_column, policy)?;
-        build_source(py, &connection.inner, config)
+        connection.source(py, table, query, schema, cursor_column, unknown_types)
     }
 
     #[getter]
@@ -326,7 +302,10 @@ impl PyPostgresSource {
 
     #[getter]
     fn unknown_types(&self) -> &'static str {
-        unknown_types_str(self.config.unknown_types)
+        match self.config.unknown_types {
+            UnknownTypePolicy::Fail => "fail",
+            UnknownTypePolicy::Text => "text",
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -368,7 +347,7 @@ impl PyPostgresStateStore {
         schema: Option<String>,
         table: String,
     ) -> PyResult<Self> {
-        init_state_store(py, &connection.inner, schema, table)
+        connection.state_store(py, schema, table)
     }
 
     #[getter]
