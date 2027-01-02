@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_schema::{Schema, SchemaRef};
 use chrono::Utc;
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -35,6 +36,62 @@ impl Default for PipelineConfig {
             extraction_metadata: ExtractionMetadataConfig::default(),
             state: StateConfig::default(),
         }
+    }
+}
+
+/// Result of pre-flight validation for a `Pipeline` without executing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationSummary {
+    /// Discovered static schema of the `Source`, or `None` when
+    /// `Source::has_static_schema()` is `false`.
+    pub schema: Option<SchemaRef>,
+}
+
+impl ValidationSummary {
+    /// Number of columns in the discovered static source schema, if available.
+    pub fn columns(&self) -> Option<usize> {
+        self.schema.as_ref().map(|s| s.fields().len())
+    }
+}
+
+impl PipelineConfig {
+    /// Validate static `Pipeline` configuration rules without contacting any
+    /// `Source`, `Sink`, or `StateStore`.
+    pub fn validate(&self) -> Result<()> {
+        if self.batch_size == 0 {
+            return Err(Error::config("batch_size must be greater than 0"));
+        }
+        if self.buffer_size == 0 {
+            return Err(Error::config("buffer_size must be greater than 0"));
+        }
+        self.extraction_metadata.validate()?;
+        self.state.validate()?;
+        Ok(())
+    }
+
+    /// Validate `ExtractionMetadata` collisions and active `cursor_column`
+    /// compatibility against `schema`.
+    ///
+    /// Extraction Metadata collisions are checked before `Cursor` errors.
+    pub fn check_schema(&self, schema: &Schema) -> Result<()> {
+        self.extraction_metadata.check_schema(schema)?;
+        self.state.check_schema(schema)?;
+        Ok(())
+    }
+
+    /// Validate static config and, when `source.has_static_schema()` is `true`,
+    /// discover and verify the `Source`'s upfront schema without calling
+    /// `extract()`.
+    pub async fn validate_source(&self, source: &dyn Source) -> Result<ValidationSummary> {
+        self.validate()?;
+        if !source.has_static_schema() {
+            return Ok(ValidationSummary { schema: None });
+        }
+        let schema = source.schema().await?;
+        self.check_schema(schema.as_ref())?;
+        Ok(ValidationSummary {
+            schema: Some(schema),
+        })
     }
 }
 
@@ -125,13 +182,15 @@ impl Pipeline {
         }))
     }
 
+    /// Validate static configuration and, when the `Source` declares a static
+    /// schema, verify schema compatibility without running `extract()`, writing
+    /// to the `Sink`, or touching the `StateStore`.
+    pub async fn validate(&self) -> Result<ValidationSummary> {
+        self.config.validate_source(self.source.as_ref()).await
+    }
+
     pub async fn run(mut self) -> Result<RunSummary> {
-        if self.config.batch_size == 0 {
-            return Err(Error::config("batch_size must be greater than 0"));
-        }
-        if self.config.buffer_size == 0 {
-            return Err(Error::config("buffer_size must be greater than 0"));
-        }
+        self.config.validate()?;
 
         let state_ctx = self.resolve_state_context()?;
         let start = Instant::now();
