@@ -1,4 +1,4 @@
-"""Fresh-context implement -> tiered review -> minor fix -> verification workflow.
+"""Diff-scoped implement -> fresh review -> auto-fix -> warm verify workflow.
 
 Invoked via Antigravity's `run_workflow` tool from
 `.agents/skills/implement-and-review/SKILL.md`.
@@ -19,29 +19,34 @@ IMPLEMENT_SCHEMA = {
     "required": ["head_sha", "commits", "summary"],
 }
 
+FINDING_PROPERTIES = {
+    "id": {"type": "string"},
+    "title": {"type": "string"},
+    "file": {"type": "string"},
+    "start_line": {"type": "integer"},
+    "end_line": {"type": "integer"},
+    "issue": {"type": "string"},
+    "proposed_solution": {"type": "string"},
+    "details": {"type": "string"},
+}
+
+FINDING_REQUIRED = [
+    "id",
+    "title",
+    "file",
+    "start_line",
+    "issue",
+    "proposed_solution",
+    "details",
+]
+
 FINDING_SCHEMA = {
     "type": "object",
     "properties": {
-        "id": {"type": "string"},
+        **FINDING_PROPERTIES,
         "tier": {"type": "string", "enum": ["auto_fix", "needs_review"]},
-        "title": {"type": "string"},
-        "file": {"type": "string"},
-        "start_line": {"type": "integer"},
-        "end_line": {"type": "integer"},
-        "issue": {"type": "string"},
-        "proposed_solution": {"type": "string"},
-        "details": {"type": "string"},
     },
-    "required": [
-        "id",
-        "tier",
-        "title",
-        "file",
-        "start_line",
-        "issue",
-        "proposed_solution",
-        "details",
-    ],
+    "required": [*FINDING_REQUIRED, "tier"],
 }
 
 REVIEW_SCHEMA = {
@@ -54,61 +59,30 @@ REVIEW_SCHEMA = {
     "required": ["finding_count", "worst_issue", "findings"],
 }
 
-SKIPPED_SPEC_REVIEW = {
-    "finding_count": 0,
-    "worst_issue": "none",
-    "findings": [],
-    "skipped": True,
-}
-
-APPLIED_FIX_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "finding_id": {"type": "string"},
-        "summary": {"type": "string"},
-        "file": {"type": "string"},
-        "start_line": {"type": "integer"},
-        "end_line": {"type": "integer"},
-        "commit": {"type": "string"},
-    },
-    "required": ["finding_id", "summary", "file", "start_line", "commit"],
-}
-
 FIX_SCHEMA = {
     "type": "object",
     "properties": {
         "head_sha": {"type": "string"},
         "commits": {"type": "array", "items": {"type": "string"}},
-        "applied": {"type": "array", "items": APPLIED_FIX_SCHEMA},
+        "applied": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "finding_id": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "file": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
+                    "commit": {"type": "string"},
+                },
+                "required": ["finding_id", "summary", "file", "start_line", "commit"],
+            },
+        },
         "deferred": {"type": "array", "items": FINDING_SCHEMA},
         "tests_run": {"type": "string"},
     },
     "required": ["head_sha", "commits", "applied", "deferred"],
-}
-
-VERIFY_FINDING_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "id": {"type": "string"},
-        "axis": {"type": "string", "enum": ["standards", "spec"]},
-        "title": {"type": "string"},
-        "file": {"type": "string"},
-        "start_line": {"type": "integer"},
-        "end_line": {"type": "integer"},
-        "issue": {"type": "string"},
-        "proposed_solution": {"type": "string"},
-        "details": {"type": "string"},
-    },
-    "required": [
-        "id",
-        "axis",
-        "title",
-        "file",
-        "start_line",
-        "issue",
-        "proposed_solution",
-        "details",
-    ],
 }
 
 VERIFY_SCHEMA = {
@@ -117,10 +91,19 @@ VERIFY_SCHEMA = {
         "verdict": {"type": "string", "enum": ["pass", "issues_found"]},
         "summary": {"type": "string"},
         "verified_fix_ids": {"type": "array", "items": {"type": "string"}},
-        "remaining_findings": {"type": "array", "items": VERIFY_FINDING_SCHEMA},
+        "remaining_findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": FINDING_PROPERTIES,
+                "required": FINDING_REQUIRED,
+            },
+        },
     },
     "required": ["verdict", "summary", "verified_fix_ids", "remaining_findings"],
 }
+
+SKIPPED_SPEC_REVIEW = {"finding_count": 0, "worst_issue": "none", "findings": [], "skipped": True}
 
 
 def _require_arg(name):
@@ -134,107 +117,43 @@ def _short_sha(sha):
     return (sha or "").strip()[:7]
 
 
-def _split_by_tier(findings):
-    auto_fix = []
-    needs_review = []
-    for finding in findings:
-        # Treat anything not explicitly marked auto_fix as needing human review.
-        if finding.get("tier") == "auto_fix":
-            auto_fix.append(finding)
-        else:
-            needs_review.append(finding)
-    return auto_fix, needs_review
+def _location_text(item):
+    rel = (item.get("file") or "").strip()
+    if not rel:
+        return "(file not specified)"
+    start, end = item.get("start_line") or 0, item.get("end_line") or 0
+    if start > 0 and end > start:
+        return f"{rel}:{start}-{end}"
+    return f"{rel}:{start}" if start > 0 else rel
 
 
-def _format_file_link(workspace_root, rel_path, start_line=0, end_line=0):
+def _file_link(workspace_root, rel_path, start_line=0, end_line=0):
     raw = (rel_path or "").strip()
     if not raw:
         return ""
     abs_path = Path(workspace_root) / Path(raw)
-    uri = abs_path.as_uri()
-    name = abs_path.name
-    start = start_line or 0
-    end = end_line or 0
+    uri, name = abs_path.as_uri(), abs_path.name
+    start, end = start_line or 0, end_line or 0
     if start > 0 and end > start:
         return f"[{name}:{start}-{end}]({uri}#L{start}-L{end})"
-    if start > 0:
-        return f"[{name}:{start}]({uri}#L{start})"
-    return f"[{name}]({uri})"
+    return f"[{name}:{start}]({uri}#L{start})" if start > 0 else f"[{name}]({uri})"
 
 
-def _format_location_plain(finding):
-    rel_path = (finding.get("file") or "").strip()
-    if not rel_path:
-        return "(file not specified)"
-    start = finding.get("start_line") or 0
-    end = finding.get("end_line") or 0
-    if start > 0 and end > start:
-        return f"{rel_path}:{start}-{end}"
-    if start > 0:
-        return f"{rel_path}:{start}"
-    return rel_path
-
-
-def _format_findings_for_prompt(findings):
-    if not findings:
+def _format_bullets(items, include_solution=False):
+    if not items:
         return "- (none)"
     lines = []
-    for finding in findings:
-        loc = _format_location_plain(finding)
-        lines.append(
-            f"- [{finding['id']}] {finding['title']} ({loc})\n"
-            f"  - Issue: {finding['issue']}\n"
-            f"  - Proposed solution: {finding['proposed_solution']}"
-        )
-    return "\n".join(lines)
-
-
-def _format_decision_group(heading, findings, workspace_root):
-    lines = [f"### {heading}", ""]
-    for finding in findings:
-        link = _format_file_link(
-            workspace_root,
-            finding.get("file"),
-            finding.get("start_line"),
-            finding.get("end_line"),
-        )
-        link_suffix = f" ({link})" if link else ""
-        lines.append(f"- **[{finding['id']}] {finding['title']}**{link_suffix}")
-        lines.append(f"  - **Issue:** {finding['issue']}")
-        lines.append(f"  - **Proposed solution:** {finding['proposed_solution']}")
-        details = (finding.get("details") or "").strip()
-        if details:
-            lines.append("  <details>")
-            lines.append("  <summary>Details</summary>")
-            lines.append("")
-            for detail_line in details.splitlines():
-                indented = f"  {detail_line}" if detail_line.strip() else ""
-                lines.append(indented)
-            lines.append("")
-            lines.append("  </details>")
-    return "\n".join(lines)
-
-
-def _format_applied_fixes(applied, workspace_root):
-    if not applied:
-        return "None."
-    lines = []
-    for item in applied:
-        link = _format_file_link(
-            workspace_root,
-            item.get("file"),
-            item.get("start_line"),
-            item.get("end_line"),
-        )
-        commit = _short_sha(item.get("commit"))
-        tail_parts = []
-        if link:
-            tail_parts.append(link)
-        if commit:
-            tail_parts.append(f"(`{commit}`)")
-        tail = " ".join(tail_parts)
-        tail_suffix = f" — {tail}" if tail else ""
-        lines.append(f"- **[{item['finding_id']}]** {item['summary']}{tail_suffix}")
+    for item in items:
+        if include_solution:
+            lines.append(
+                f"- [{item['id']}] {item['title']} ({_location_text(item)})\n"
+                f"  - Issue: {item['issue']}\n"
+                f"  - Proposed solution: {item['proposed_solution']}"
+            )
+        elif "finding_id" in item:
+            lines.append(f"- [{item['finding_id']}] {item['summary']} ({_location_text(item)})")
+        else:
+            lines.append(f"- [{item['id']}] {item['title']}")
     return "\n".join(lines)
 
 
@@ -248,275 +167,202 @@ def _format_usage():
     )
 
 
-def _implement_prompt(task, branch, base_ref, spec_source):
-    spec_line = spec_source if spec_source else "(none provided; check the ticket or repo docs)"
+def _implement_prompt(workspace_root, task, branch, base_ref, spec_source):
+    spec_line = spec_source or "(none provided; check the ticket or repo docs)"
     return (
         f"Implement task on branch {branch}\n\n"
-        f"## Inputs\n"
+        f"- Working directory: `{workspace_root}`\n"
         f"- Task: {task}\n"
         f"- Branch: `{branch}`\n"
         f"- Base ref: `{base_ref}`\n"
         f"- Spec source: {spec_line}\n\n"
-        f"## Instructions\n"
-        f"1. Verify the current git branch is `{branch}` before making edits.\n"
-        f"2. Read `.agents/skills/tdd/SKILL.md`, `AGENTS.md`, and `GLOSSARY.md` (if present). "
-        f"If the task or spec source references a GitHub issue, fetch it via `gh issue view` "
-        f"following `docs/agents/issue-tracker.md`.\n"
-        f"3. Implement the work in vertical red->green TDD slices. Choose clean public seams "
-        f"autonomously without prompting the user.\n"
-        f"4. Run typechecking and targeted tests regularly, then run the full test suite once at the end.\n"
-        f"5. Commit all changes to `{branch}`.\n"
-        f"6. Finish immediately after committing and passing tests by calling `finish` with:\n"
-        f"   - `head_sha`: current `git rev-parse HEAD`\n"
-        f"   - `commits`: oneline commit list from `git log {base_ref}..HEAD --oneline`\n"
-        f"   - `summary`: concise summary of the behavior implemented\n"
-        f"   - `spec_pointer`: issue reference, spec path, or empty string\n"
-        f"   - `tests_run`: summary of typecheck and test commands executed and their outcome\n\n"
-        f"Code review, minor fixes, and independent verification run in separate fresh phases after this one ends."
+        f"1. Verify the current git branch is `{branch}` before editing.\n"
+        f"2. Read `AGENTS.md`, `GLOSSARY.md` (if present), and relevant `docs/adr/` files. "
+        f"If a GitHub issue is referenced, fetch it via `gh issue view` following `docs/agents/issue-tracker.md`.\n"
+        f"3. Implement in vertical red->green TDD slices: write a failing behavioral test, make it pass, "
+        f"then refactor to eliminate unnecessary duplication within your change. "
+        f"Choose clean public seams autonomously without prompting.\n"
+        f"4. Use `./scripts/check.sh --rust-only` for fast Rust iteration, and run full `./scripts/check.sh` "
+        f"cleanly before committing.\n"
+        f"5. Commit all changes to `{branch}` and call `finish` with `head_sha`, `commits` "
+        f"(`git log {base_ref}..HEAD --oneline`), `summary`, `spec_pointer`, and `tests_run`."
     )
 
 
-def _standards_prompt(base_ref):
+def _standards_standing_prompt(workspace_root):
     return (
-        f"Review Standards axis for {base_ref}..HEAD\n\n"
-        f"## Instructions\n"
-        f"1. Read `.agents/skills/code-review/SKILL.md` and execute Steps 3 and 4 for the "
-        f"**Standards** axis only (repo standards discovery + Fowler smell baseline + Standards brief).\n"
-        f"2. Inspect the change using:\n"
-        f"   - `git diff --merge-base {base_ref}`\n"
-        f"   - `git ls-files --others --exclude-standard`\n"
-        f"   - `git log {base_ref}..HEAD --oneline`\n"
-        f"3. Follow the skill's rules: documented repo standards override the smell baseline, "
-        f"baseline smells are judgement calls, and skip anything tooling already enforces.\n"
-        f"4. Classify every finding in `findings` using IDs `STD-1`, `STD-2`, ...:\n"
-        f"   - `tier: \"auto_fix\"`: clear, low-risk documented-standard violation or tiny obvious "
-        f"cleanup with one unambiguous fix.\n"
-        f"   - `tier: \"needs_review\"`: Fowler smell judgement call, structural/design refactor, "
-        f"or trade-off the user should decide on.\n"
-        f"   - `file`: workspace-relative path.\n"
-        f"   - `start_line` / `end_line`: 1-based line numbers (`0` if file-level).\n"
-        f"   - `issue`: 1 concise sentence citing the standard rule or smell name.\n"
-        f"   - `proposed_solution`: 1 concise sentence concrete fix.\n"
-        f"   - `details`: 2-4 concise sentences explaining why it is a problem (bug/maintenance risk "
-        f"or violated invariant) and why it is worth changing (what improves vs. leaving it as-is).\n"
-        f"5. Call `finish` with `finding_count`, `worst_issue` (or `\"none\"`), and `findings`."
+        f"You are the **Standards** reviewer for this branch (working directory: `{workspace_root}`).\n"
+        f"Read `AGENTS.md`, `GLOSSARY.md` (if present), and relevant `docs/adr/` files.\n\n"
+        f"Rules:\n"
+        f"- **Strict diff-only scope lock:** Report ONLY issues introduced or directly worsened by lines "
+        f"added or modified in the target diff (or untracked files). Read surrounding lines only for context. "
+        f"NEVER report pre-existing issues in untouched lines, untouched files, or unrelated modules.\n"
+        f"- Skip anything `./scripts/check.sh` (`cargo fmt`, `cargo clippy -D warnings`, `cargo test`, "
+        f"`pytest`) already enforces.\n"
+        f"- Base findings on `AGENTS.md` (minimal public API, cohesion, no unnecessary duplication, "
+        f"exhaustive state & honest naming, domain/ADR alignment) plus Fowler code smells.\n"
+        f"- `tier: \"auto_fix\"` (default for internal quality): duplicated code or repeated logic introduced "
+        f"in the diff (extract a shared internal helper), unused/over-broad `pub` exports with zero production "
+        f"callers, cohesion moves, exhaustive matches / removing impossible `_` fallbacks / honest naming, "
+        f"small local refactors, and missing edge-case tests. If fixing it does NOT change a public API/contract, "
+        f"user-visible behavior, or an ADR decision, mark it `auto_fix`.\n"
+        f"- `tier: \"needs_review\"` (strictly human decisions): public API or CLI/Python signature changes, "
+        f"architectural trade-offs or reopening a `docs/adr/` decision, or high-risk structural refactors "
+        f"with multiple valid designs."
     )
 
 
-def _spec_prompt(base_ref, effective_spec):
+def _standards_turn_prompt(base_ref):
     return (
-        f"Review Spec axis for {base_ref}..HEAD\n\n"
-        f"## Spec source\n"
-        f"{effective_spec}\n\n"
-        f"## Instructions\n"
-        f"1. Read `.agents/skills/code-review/SKILL.md` and execute Step 4 for the **Spec** axis only.\n"
-        f"2. Resolve the spec source above: fetch via `gh issue view` if it references a GitHub issue, "
-        f"read the file if it is a path, or use it directly if it contains inline requirements.\n"
-        f"3. Inspect the change using:\n"
-        f"   - `git diff --merge-base {base_ref}`\n"
-        f"   - `git ls-files --others --exclude-standard`\n"
-        f"   - `git log {base_ref}..HEAD --oneline`\n"
-        f"4. Classify every finding in `findings` using IDs `SPEC-1`, `SPEC-2`, ...:\n"
-        f"   - `tier: \"auto_fix\"`: small, unambiguous missing detail, clear bug, or low-risk spec "
-        f"mismatch with one obvious fix.\n"
-        f"   - `tier: \"needs_review\"`: major missing behavior, ambiguous spec interpretation, "
-        f"API/contract change, or scope-creep removal the user should decide on.\n"
-        f"   - `file`: workspace-relative path.\n"
-        f"   - `start_line` / `end_line`: 1-based line numbers (`0` if file-level).\n"
-        f"   - `issue`: 1 concise sentence quoting the spec line.\n"
-        f"   - `proposed_solution`: 1 concise sentence concrete fix.\n"
-        f"   - `details`: 2-4 concise sentences explaining why it is a problem (bug/maintenance risk "
-        f"or violated invariant) and why it is worth changing (what improves vs. leaving it as-is).\n"
-        f"5. Call `finish` with `finding_count`, `worst_issue` (or `\"none\"`), and `findings`."
+        f"Review Standards axis for `{base_ref}..HEAD`.\n"
+        f"Inspect `git diff --merge-base {base_ref}`, `git ls-files --others --exclude-standard`, "
+        f"and `git log {base_ref}..HEAD --oneline`.\n"
+        f"Use IDs `STD-1`, `STD-2`, ..., workspace-relative `file`, 1-based `start_line`/`end_line` (`0` if file-level), "
+        f"concise 1-sentence `issue` and `proposed_solution`, and 2-4 sentence `details`.\n"
+        f"Call `finish` with `finding_count`, `worst_issue` (or `\"none\"`), and `findings`."
     )
 
 
-def _fix_prompt(branch, base_ref, effective_spec, auto_fix_findings, held_back_findings):
-    spec_line = effective_spec if effective_spec else "(no spec available)"
-    held_back_lines = []
-    for item in held_back_findings:
-        held_back_lines.append(f"- [{item['id']}] {item['title']}")
-    held_back_block = "\n".join(held_back_lines) if held_back_lines else "- (none)"
+def _spec_standing_prompt(workspace_root, effective_spec):
     return (
-        f"Apply minor auto-fix review findings on branch {branch}\n\n"
-        f"## Context\n"
+        f"You are the **Spec** reviewer for this branch (working directory: `{workspace_root}`).\n"
+        f"Spec source: {effective_spec}\n"
+        f"Resolve the spec up front (`gh issue view` per `docs/agents/issue-tracker.md` for an issue ref, "
+        f"read the file for a path, or use inline text).\n\n"
+        f"Rules:\n"
+        f"- **Strict diff-only scope lock:** Report ONLY missing requirements, wrong behavior, or scope creep "
+        f"relative to the ticket/spec and this branch's diff. Do NOT flag unrelated codebase issues.\n"
+        f"- `tier: \"auto_fix\"`: small unambiguous bug, missing spec-required edge-case test, or minor behavior "
+        f"mismatch with one clear fix.\n"
+        f"- `tier: \"needs_review\"`: major missing feature, ambiguous spec requirement needing clarification, "
+        f"public API/contract discrepancy, or scope-creep removal the user should approve."
+    )
+
+
+def _spec_turn_prompt(base_ref):
+    return (
+        f"Review Spec axis for `{base_ref}..HEAD`.\n"
+        f"Inspect `git diff --merge-base {base_ref}`, `git ls-files --others --exclude-standard`, "
+        f"and `git log {base_ref}..HEAD --oneline`.\n"
+        f"Use IDs `SPEC-1`, `SPEC-2`, ..., workspace-relative `file`, 1-based `start_line`/`end_line` (`0` if file-level), "
+        f"concise 1-sentence `issue` (quoting the spec line) and `proposed_solution`, and 2-4 sentence `details`.\n"
+        f"Call `finish` with `finding_count`, `worst_issue` (or `\"none\"`), and `findings`."
+    )
+
+
+def _fix_prompt(workspace_root, branch, base_ref, auto_fix_findings, held_back_findings):
+    return (
+        f"Apply auto-fix review findings on branch {branch}\n\n"
+        f"- Working directory: `{workspace_root}`\n"
         f"- Branch: `{branch}`\n"
-        f"- Base ref: `{base_ref}`\n"
-        f"- Spec source: {spec_line}\n\n"
-        f"## Auto-Fix Findings (Apply Only These)\n"
-        f"{_format_findings_for_prompt(auto_fix_findings)}\n\n"
-        f"## Held Back for Human Review (Do Not Touch)\n"
-        f"{held_back_block}\n\n"
-        f"## Instructions\n"
-        f"1. Verify the current git branch is `{branch}` before making edits.\n"
-        f"2. Apply ONLY the `auto_fix` findings listed above. If an item turns out non-trivial, "
-        f"ambiguous, or risky once inspecting the code, do not force an edit — return it in "
-        f"`deferred` with `tier: \"needs_review\"`, a clear `proposed_solution`, and `details` "
-        f"explaining why it is a problem and why it was deferred for human judgement.\n"
-        f"3. Leave all held-back findings untouched for the human.\n"
-        f"4. Read `.agents/skills/tdd/SKILL.md` for any behavior changes. Run typechecking and the "
-        f"full test suite before committing.\n"
-        f"5. Commit all fixes on top of `{branch}`.\n"
-        f"6. Call `finish` with:\n"
-        f"   - `head_sha`: current `git rev-parse HEAD`\n"
-        f"   - `commits`: oneline commit list of fix commits added in this phase\n"
-        f"   - `applied`: list of applied fixes with accurate post-fix `file`, `start_line`, "
-        f"`end_line`, and short `commit` SHA\n"
-        f"   - `deferred`: list of any auto-fix items deferred to human review\n"
-        f"   - `tests_run`: summary of typecheck and test commands executed and their outcome"
+        f"- Base ref: `{base_ref}`\n\n"
+        f"## Auto-Fix Findings (Apply All)\n{_format_bullets(auto_fix_findings, include_solution=True)}\n\n"
+        f"## Held Back for Human Review (Do Not Touch)\n{_format_bullets(held_back_findings)}\n\n"
+        f"1. Verify the current git branch is `{branch}` before editing.\n"
+        f"2. Follow `AGENTS.md` and apply ALL `auto_fix` findings above (including deduplication, "
+        f"internal helper extraction, visibility tightening, cohesion moves, and edge-case tests).\n"
+        f"3. Defer an item in `deferred` (with `tier: \"needs_review\"`, `proposed_solution`, and `details`) "
+        f"ONLY if inspecting the code reveals it requires a public API change, ADR trade-off, or ambiguous spec choice.\n"
+        f"4. Leave held-back findings untouched.\n"
+        f"5. Run full `./scripts/check.sh` cleanly before committing fixes on `{branch}`.\n"
+        f"6. Call `finish` with `head_sha`, `commits` (new fix commits only), `applied` (accurate post-fix lines "
+        f"and short `commit` SHA), `deferred`, and `tests_run`."
     )
 
 
-def _verify_prompt(base_ref, impl_head, effective_spec, applied_fixes, held_back_findings):
-    spec_line = effective_spec if effective_spec else "(no spec available)"
-    applied_lines = []
-    for item in applied_fixes:
-        loc = _format_location_plain(item)
-        applied_lines.append(f"- [{item['finding_id']}] {item['summary']} ({loc})")
-    applied_block = "\n".join(applied_lines) if applied_lines else "- (none)"
-    held_back_lines = []
-    for item in held_back_findings:
-        held_back_lines.append(f"- [{item['id']}] {item['title']}")
-    held_back_block = "\n".join(held_back_lines) if held_back_lines else "- (none)"
+def _verify_turn_prompt(axis_label, impl_head, applied_fixes, held_back_findings):
+    id_prefix = "VER-SPEC" if axis_label == "Spec" else "VER-STD"
     return (
-        f"Independently verify post-fix diff for {base_ref}..HEAD\n\n"
-        f"## Context\n"
-        f"- Base ref: `{base_ref}`\n"
-        f"- Pre-fix implementation head: `{impl_head}`\n"
-        f"- Spec source: {spec_line}\n\n"
-        f"## Applied Auto-Fixes to Verify\n"
-        f"{applied_block}\n\n"
-        f"## Intentionally Held Back for Human Review (Do Not Re-Report)\n"
-        f"{held_back_block}\n\n"
-        f"## Instructions\n"
-        f"1. Read `.agents/skills/code-review/SKILL.md`.\n"
-        f"2. Inspect the fix diff (`git diff {impl_head}..HEAD`), the full branch diff "
-        f"(`git diff --merge-base {base_ref}`), untracked files "
-        f"(`git ls-files --others --exclude-standard`), and commits (`git log {base_ref}..HEAD --oneline`). "
-        f"If a spec source is provided, resolve it too.\n"
-        f"3. Verify every applied auto-fix resolved its issue without introducing regressions, "
-        f"standard breaches, or spec drift.\n"
-        f"4. Do NOT re-report the intentionally held-back findings listed above unless a fix made one worse.\n"
-        f"5. Call `finish` with:\n"
-        f"   - `verdict`: `\"pass\"` if clean, or `\"issues_found\"` if any unresolved/new issues remain\n"
-        f"   - `summary`: concise 1-2 sentence overall verification result\n"
-        f"   - `verified_fix_ids`: IDs of applied fixes verified clean\n"
-        f"   - `remaining_findings`: any unresolved or newly introduced issues using IDs `VER-1`, "
-        f"`VER-2`, ..., tagged with `axis` (`\"standards\"` or `\"spec\"`), workspace-relative `file`, "
-        f"1-based `start_line` / `end_line` (`0` if file-level), `issue`, `proposed_solution`, and "
-        f"`details` (2-4 concise sentences explaining why it is a problem and why it is worth changing)"
+        f"Warm-verify your {axis_label} fixes in `{impl_head}..HEAD`.\n\n"
+        f"## Applied Fixes to Check\n{_format_bullets(applied_fixes)}\n\n"
+        f"## Intentionally Held Back (Do Not Re-Report)\n{_format_bullets(held_back_findings)}\n\n"
+        f"Inspect ONLY `git diff {impl_head}..HEAD`. Confirm the applied fixes resolved their issues "
+        f"and introduced no new {axis_label.lower()} problems. Do NOT re-report held-back items and "
+        f"do NOT hunt for issues outside the fix diff.\n"
+        f"Call `finish` with `verdict` (`\"pass\"` or `\"issues_found\"`), 1-2 sentence `summary`, "
+        f"`verified_fix_ids`, and `remaining_findings` (IDs `{id_prefix}-1`, ...)."
     )
 
 
-def _start_reviewer(job):
-    role, prompt = job
-    return agent(
-        prompt,
-        schema=REVIEW_SCHEMA,
-        role=role,
-        type_name="self",
-        workspace="inherit",
-    )
+def _finding_axis(finding_id, axis_by_id):
+    return axis_by_id.get(finding_id) or ("spec" if (finding_id or "").startswith("SPEC-") else "standards")
 
 
-async def _run_code_review(base_ref, effective_spec):
-    phase("Code Review")
-
-    # Always run Standards; skip spawning a Spec agent when there is no spec.
-    standards_job = ("Review: Standards", _standards_prompt(base_ref))
-    if not effective_spec:
-        standards = await _start_reviewer(standards_job)
-        return standards, SKIPPED_SPEC_REVIEW
-
-    # Run both axes concurrently in fresh contexts; results stay in input order.
-    spec_job = ("Review: Spec", _spec_prompt(base_ref, effective_spec))
-    standards, spec = await parallel([standards_job, spec_job], _start_reviewer)
-    return standards, spec
-
-
-def _render_artifact(
-    task,
-    branch,
-    base_ref,
-    final_sha,
-    impl,
-    spec_skipped,
-    std_review,
-    spec_review,
-    fix_result,
-    auto_fix_count,
-    verify_status,
-    verify_result,
-    workspace_root,
-):
-    short_base = _short_sha(base_ref)
-    short_final = _short_sha(final_sha)
-    tests_summary = ""
-    if fix_result and fix_result.get("tests_run"):
-        tests_summary = fix_result["tests_run"]
-    elif impl.get("tests_run"):
-        tests_summary = impl["tests_run"]
-    else:
-        tests_summary = "(not reported)"
-
-    lines = [
-        f"# Review Summary: {task}",
-        "",
-        f"- **Branch:** `{branch}` (`{short_base}` → `{short_final}`)",
-        f"- **Implemented:** {impl['summary']}",
-        f"- **Tests:** {tests_summary}",
-        f"- **Independent Verification:** {verify_status}",
-        "",
-        "## Needs Your Decision",
-        "",
-    ]
-
-    if not std_review and not spec_review:
-        lines.append("None — ready to review/merge.")
-    else:
-        if std_review:
-            lines.append(_format_decision_group("Standards", std_review, workspace_root))
-            if spec_review:
-                lines.append("")
-        if spec_review:
-            lines.append(_format_decision_group("Spec", spec_review, workspace_root))
-    if spec_skipped:
-        lines.append("")
-        lines.append("_Spec review skipped — no spec available._")
-
-    remaining = verify_result.get("remaining_findings") if verify_result else []
-    if remaining:
-        ver_std = [item for item in remaining if item.get("axis") != "spec"]
-        ver_spec = [item for item in remaining if item.get("axis") == "spec"]
-        lines.extend(["", "## Independent Verification Findings", ""])
-        if ver_std:
-            lines.append(_format_decision_group("Standards", ver_std, workspace_root))
-            if ver_spec:
-                lines.append("")
-        if ver_spec:
-            lines.append(_format_decision_group("Spec", ver_spec, workspace_root))
-
-    lines.extend(["", "## Auto-Fixed (Minor)", ""])
-    if auto_fix_count == 0:
-        lines.append("Skipped — no minor fixes needed.")
-    elif fix_result:
-        lines.append(_format_applied_fixes(fix_result.get("applied"), workspace_root))
-    else:
-        lines.append("None.")
-
+def _format_decision_group(heading, findings, workspace_root):
+    lines = [f"### {heading}", ""]
+    for item in findings:
+        link = _file_link(workspace_root, item.get("file"), item.get("start_line"), item.get("end_line"))
+        lines.append(f"- **[{item['id']}] {item['title']}**{f' ({link})' if link else ''}")
+        lines.append(f"  - **Issue:** {item['issue']}")
+        lines.append(f"  - **Proposed solution:** {item['proposed_solution']}")
+        details = (item.get("details") or "").strip()
+        if details:
+            lines.extend(["  <details>", "  <summary>Details</summary>", ""])
+            lines.extend(f"  {line}" if line.strip() else "" for line in details.splitlines())
+            lines.extend(["", "  </details>"])
     return "\n".join(lines)
 
 
-async def run_pipeline():
+def _render_axis_sections(std_items, spec_items, workspace_root):
+    parts = []
+    if std_items:
+        parts.append(_format_decision_group("Standards", std_items, workspace_root))
+    if spec_items:
+        parts.append(_format_decision_group("Spec", spec_items, workspace_root))
+    return "\n\n".join(parts)
+
+
+def _render_header(task, branch, base_ref, final_sha, summary, checks, verify_status):
+    return [
+        f"# Review Summary: {task}",
+        "",
+        f"- **Branch:** `{branch}` (`{_short_sha(base_ref)}` → `{_short_sha(final_sha)}`)",
+        f"- **Implemented:** {summary}",
+        f"- **Checks:** {checks}",
+        f"- **Verification:** {verify_status}",
+    ]
+
+
+def _render_artifact(
+    task, branch, base_ref, final_sha, impl, spec_skipped, std_review, spec_review,
+    fix_result, auto_fix_count, verify_status, ver_std, ver_spec, workspace_root,
+):
+    checks = (fix_result or {}).get("tests_run") or impl.get("tests_run") or "(not reported)"
+    lines = _render_header(task, branch, base_ref, final_sha, impl["summary"], checks, verify_status) + [
+        "",
+        "## Needs Your Decision",
+        "",
+        _render_axis_sections(std_review, spec_review, workspace_root) or "None — ready to review/merge.",
+    ]
+    if spec_skipped:
+        lines.extend(["", "_Spec review skipped — no spec available._"])
+    if ver_std or ver_spec:
+        lines.extend(["", "## Verification Findings", "", _render_axis_sections(ver_std, ver_spec, workspace_root)])
+    lines.extend(["", "## Auto-Fixed", ""])
+    applied = (fix_result or {}).get("applied") or []
+    if auto_fix_count == 0:
+        lines.append("Skipped — no auto-fixes needed.")
+    elif applied:
+        for item in applied:
+            link = _file_link(workspace_root, item.get("file"), item.get("start_line"), item.get("end_line"))
+            sha = _short_sha(item.get("commit"))
+            tail = " ".join(part for part in (link, f"(`{sha}`)" if sha else "") if part)
+            lines.append(f"- **[{item['finding_id']}]** {item['summary']}{f' — {tail}' if tail else ''}")
+    else:
+        lines.append("None.")
+    return "\n".join(lines)
+
+
+async def _run_phases():
     task = _require_arg("task")
     base_ref = _require_arg("base_ref")
     branch = _require_arg("branch")
     spec_source = (args.get("spec_source") or "").strip()
-    workspace_root = str(WORKSPACES[0]) if WORKSPACES else os.getcwd()
+    workspace_root = str(Path((args.get("workdir") or "").strip() or os.getcwd()).resolve())
 
     phase("Implement")
     impl = await agent(
-        _implement_prompt(task, branch, base_ref, spec_source),
+        _implement_prompt(workspace_root, task, branch, base_ref, spec_source),
         schema=IMPLEMENT_SCHEMA,
         role="Implementer",
         type_name="self",
@@ -524,115 +370,140 @@ async def run_pipeline():
     )
 
     impl_head = impl["head_sha"].strip()
-    # Skip review, fixing, and verification when implementation produced no commits.
     if not impl["commits"] or impl_head == base_ref:
-        log("No commits produced in Implement phase; skipping Review, Fix, and Verification phases.")
+        log("No commits produced in Implement phase; skipping Review, Auto-Fix, and Verification.")
         log(_format_usage())
+        header = _render_header(
+            task,
+            branch,
+            base_ref,
+            impl_head,
+            impl["summary"],
+            impl.get("tests_run") or "(not reported)",
+            "Skipped — no commits produced.",
+        )
         print(
-            f"# Review Summary: {task}\n\n"
-            f"- **Branch:** `{branch}` (`{_short_sha(base_ref)}` → `{_short_sha(impl_head)}`)\n"
-            f"- **Implemented:** {impl['summary']}\n"
-            f"- **Tests:** {impl.get('tests_run') or '(not reported)'}\n"
-            f"- **Independent Verification:** Skipped — no commits produced.\n\n"
-            f"No commits produced in Implement phase; Review, Fix, and Independent Verification were skipped."
+            "\n".join(header)
+            + "\n\nNo commits produced in Implement phase; Review, Auto-Fix, and Verification were skipped."
         )
         return
 
-    impl_spec = (impl.get("spec_pointer") or "").strip()
-    effective_spec = spec_source or impl_spec
-
-    standards, spec = await _run_code_review(base_ref, effective_spec)
-    std_auto, std_review = _split_by_tier(standards.get("findings") or [])
-    spec_auto, spec_review = _split_by_tier(spec.get("findings") or [])
-    auto_fix_findings = std_auto + spec_auto
-    held_back_findings = std_review + spec_review
-
-    # Remember each auto-fix item's origin axis in case the fixer defers it back.
-    axis_by_id = {}
-    for item in std_auto:
-        axis_by_id[item["id"]] = "standards"
-    for item in spec_auto:
-        axis_by_id[item["id"]] = "spec"
-
-    log(
-        f"Standards: {standards['finding_count']} finding(s) "
-        f"({len(std_auto)} auto-fix, {len(std_review)} needs review), worst: {standards['worst_issue']} | "
-        f"Spec: {spec['finding_count']} finding(s) "
-        f"({len(spec_auto)} auto-fix, {len(spec_review)} needs review), worst: {spec['worst_issue']}"
-    )
-
-    fix_result = None
-    # Only spawn the fixer when at least one low-risk auto_fix finding exists.
-    if auto_fix_findings:
-        phase("Fix Minor Findings")
-        fix_result = await agent(
-            _fix_prompt(branch, base_ref, effective_spec, auto_fix_findings, held_back_findings),
-            schema=FIX_SCHEMA,
-            role="Review Fixer",
+    effective_spec = spec_source or (impl.get("spec_pointer") or "").strip()
+    standards_reviewer = None
+    spec_reviewer = None
+    jobs = None
+    try:
+        phase("Code Review")
+        standards_reviewer = agent(
+            _standards_standing_prompt(workspace_root),
+            role="Review: Standards",
             type_name="self",
             workspace="inherit",
         )
-        for deferred in fix_result.get("deferred") or []:
-            item_id = deferred.get("id") or ""
-            axis = axis_by_id.get(item_id)
-            if axis is None:
-                axis = "spec" if item_id.startswith("SPEC-") else "standards"
-            if axis == "spec":
-                spec_review.append(deferred)
-            else:
-                std_review.append(deferred)
-    else:
-        log("No auto_fix findings; skipping Fix Minor Findings and Independent Verification.")
+        if effective_spec:
+            spec_reviewer = agent(
+                _spec_standing_prompt(workspace_root, effective_spec),
+                role="Review: Spec",
+                type_name="self",
+                workspace="inherit",
+            )
+            standards, spec = await parallel(
+                [
+                    (standards_reviewer, _standards_turn_prompt(base_ref)),
+                    (spec_reviewer, _spec_turn_prompt(base_ref)),
+                ],
+                lambda job: job[0](job[1], REVIEW_SCHEMA),
+            )
+        else:
+            standards = await standards_reviewer(_standards_turn_prompt(base_ref), REVIEW_SCHEMA)
+            spec = SKIPPED_SPEC_REVIEW
 
-    verify_result = None
-    final_sha = impl_head
-    verify_status = "Skipped — no auto-fixes applied."
+        std_auto = [f for f in (standards.get("findings") or []) if f.get("tier") == "auto_fix"]
+        std_review = [f for f in (standards.get("findings") or []) if f.get("tier") != "auto_fix"]
+        spec_auto = [f for f in (spec.get("findings") or []) if f.get("tier") == "auto_fix"]
+        spec_review = [f for f in (spec.get("findings") or []) if f.get("tier") != "auto_fix"]
+        auto_fix_findings = std_auto + spec_auto
+        axis_by_id = {
+            **{f["id"]: "standards" for f in std_auto},
+            **{f["id"]: "spec" for f in spec_auto},
+        }
 
-    # Independently verify only when Phase 3 actually added fix commits.
-    if fix_result and fix_result.get("commits") and fix_result["head_sha"].strip() != impl_head:
-        final_sha = fix_result["head_sha"].strip()
-        phase("Independent Verification")
-        verify_result = await agent(
-            _verify_prompt(
-                base_ref,
-                impl_head,
-                effective_spec,
-                fix_result.get("applied") or [],
-                std_review + spec_review,
-            ),
-            schema=VERIFY_SCHEMA,
-            role="Independent Verifier",
-            type_name="self",
-            workspace="inherit",
-        )
-        verdict = verify_result.get("verdict")
-        ver_label = "Pass" if verdict == "pass" else "Issues found"
-        verify_status = f"{ver_label} — {verify_result['summary']}"
         log(
-            f"Independent Verification: {verdict} "
-            f"({len(verify_result.get('remaining_findings') or [])} remaining finding(s))"
+            f"Standards: {standards['finding_count']} ({len(std_auto)} auto-fix, {len(std_review)} needs review), "
+            f"worst: {standards['worst_issue']} | "
+            f"Spec: {spec['finding_count']} ({len(spec_auto)} auto-fix, {len(spec_review)} needs review), "
+            f"worst: {spec['worst_issue']}"
         )
-    elif fix_result:
-        verify_status = "Skipped — all minor findings were deferred."
 
+        fix_result = None
+        if auto_fix_findings:
+            phase("Auto-Fix")
+            fix_result = await agent(
+                _fix_prompt(workspace_root, branch, base_ref, auto_fix_findings, std_review + spec_review),
+                schema=FIX_SCHEMA,
+                role="Review Fixer",
+                type_name="self",
+                workspace="inherit",
+            )
+            for deferred in fix_result.get("deferred") or []:
+                target = spec_review if _finding_axis(deferred.get("id"), axis_by_id) == "spec" else std_review
+                target.append(deferred)
+        else:
+            log("No auto_fix findings; skipping Auto-Fix and Verify Fixes.")
+
+        final_sha = impl_head
+        ver_std, ver_spec = [], []
+        verify_status = "Skipped — no auto-fixes applied."
+        if fix_result and fix_result.get("commits") and fix_result["head_sha"].strip() != impl_head:
+            final_sha = fix_result["head_sha"].strip()
+            applied = fix_result.get("applied") or []
+            applied_std = [a for a in applied if _finding_axis(a.get("finding_id"), axis_by_id) == "standards"]
+            applied_spec = [a for a in applied if _finding_axis(a.get("finding_id"), axis_by_id) == "spec"]
+
+            phase("Verify Fixes")
+            jobs = [(standards_reviewer, "Standards", applied_std, std_review)]
+            if spec_reviewer is not None and applied_spec:
+                jobs.append((spec_reviewer, "Spec", applied_spec, spec_review))
+            results = await parallel(
+                jobs,
+                lambda job: job[0](_verify_turn_prompt(job[1], impl_head, job[2], job[3]), VERIFY_SCHEMA),
+            )
+            summaries = []
+            passed = True
+            for (_, axis_label, _, _), res in zip(jobs, results):
+                if res.get("verdict") != "pass":
+                    passed = False
+                summaries.append(f"{axis_label}: {res['summary']}")
+                target = ver_spec if axis_label == "Spec" else ver_std
+                target.extend(res.get("remaining_findings") or [])
+            verify_status = f"{'Pass' if passed else 'Issues found'} — {' | '.join(summaries)}"
+            log(f"Verify Fixes: {'pass' if passed else 'issues_found'} ({len(ver_std) + len(ver_spec)} remaining)")
+        elif fix_result:
+            if fix_result.get("deferred") and not fix_result.get("applied"):
+                verify_status = "Skipped — all auto-fix findings were deferred."
+            else:
+                verify_status = "Skipped — no fix commits produced."
+
+        log(_format_usage())
+        print(
+            _render_artifact(
+                task, branch, base_ref, final_sha, impl, bool(spec.get("skipped")),
+                std_review, spec_review, fix_result, len(auto_fix_findings),
+                verify_status, ver_std, ver_spec, workspace_root,
+            )
+        )
+    finally:
+        if jobs is not None:
+            jobs.clear()
+            del jobs
+        if standards_reviewer is not None:
+            del standards_reviewer
+        if spec_reviewer is not None:
+            del spec_reviewer
+
+
+try:
+    await with_budget(_run_phases, max_agents=4, max_seconds=2400)
+except BudgetExceeded:
     log(_format_usage())
-    print(
-        _render_artifact(
-            task=task,
-            branch=branch,
-            base_ref=base_ref,
-            final_sha=final_sha,
-            impl=impl,
-            spec_skipped=bool(spec.get("skipped")),
-            std_review=std_review,
-            spec_review=spec_review,
-            fix_result=fix_result,
-            auto_fix_count=len(auto_fix_findings),
-            verify_status=verify_status,
-            verify_result=verify_result,
-            workspace_root=workspace_root,
-        )
-    )
-
-
-await run_pipeline()
+    raise
