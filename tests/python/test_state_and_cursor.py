@@ -111,6 +111,7 @@ def test_disabled_state_and_none_backend_perform_no_persistence(tmp_path: Path) 
         None,
         tippet.StateConfig(enabled=False, pipeline_id="p", cursor_column="id"),
         tippet.StateConfig(pipeline_id="p", cursor_column="id", backend="none"),
+        tippet.StateConfig(pipeline_id="p", cursor_column="id", backend=None),
     ):
         summary = tippet.Pipeline(
             src,
@@ -121,7 +122,7 @@ def test_disabled_state_and_none_backend_perform_no_persistence(tmp_path: Path) 
         assert summary.cursor is None
         assert not state_path.exists()
 
-    assert seen == [None, None, None]
+    assert seen == [None, None, None, None]
 
 
 def test_invalid_state_config_raises_config_error() -> None:

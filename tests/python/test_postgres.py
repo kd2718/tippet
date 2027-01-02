@@ -246,10 +246,10 @@ def test_state_config_default_and_explicit_none_backend() -> None:
     none_cfg = tippet.StateConfig(pipeline_id="orders", backend=None)
     assert none_cfg.backend == "none"
 
-    with pytest.raises(tippet.ConfigError, match="FileStateStore"):
+    with pytest.raises(tippet.ConfigError, match="None.*FileStateStore"):
         tippet.StateConfig(pipeline_id="orders", backend="invalid")
 
-    with pytest.raises(tippet.ConfigError):
+    with pytest.raises(tippet.ConfigError, match="None.*FileStateStore"):
         tippet.StateConfig(pipeline_id="orders", backend=123)
 
     with pytest.raises(TypeError, match="unexpected keyword argument"):

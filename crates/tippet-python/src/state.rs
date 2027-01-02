@@ -224,7 +224,7 @@ impl ParsedBackend {
                     "backend='postgres' requires a PostgresStateStore instance from PostgresConnection.state_store(...)",
                 )),
                 other => Err(ConfigError::new_err(format!(
-                    "invalid state backend '{other}'; expected 'file', 'none', FileStateStore, or PostgresStateStore"
+                    "invalid state backend '{other}'; expected 'file', 'none', None, FileStateStore, or PostgresStateStore"
                 ))),
             };
         }
@@ -233,7 +233,7 @@ impl ParsedBackend {
             .map(Self::from_store)
             .ok_or_else(|| {
                 ConfigError::new_err(
-                    "invalid state backend; expected 'file', 'none', FileStateStore, or PostgresStateStore",
+                    "invalid state backend; expected 'file', 'none', None, FileStateStore, or PostgresStateStore",
                 )
             })
     }
@@ -274,6 +274,9 @@ pub(crate) fn load_cursor(
 }
 
 /// Opt-in **State Store** and **Cursor** tracking configuration for a `Pipeline`.
+///
+/// `backend` defaults to `'file'` and accepts `'file'`, `'none'`, `None` (alias
+/// for `'none'` disabling persistence), `FileStateStore`, or `PostgresStateStore`.
 #[pyclass(name = "StateConfig", frozen)]
 #[derive(Clone)]
 pub struct PyStateConfig {
