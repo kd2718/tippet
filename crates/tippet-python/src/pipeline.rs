@@ -60,7 +60,9 @@ impl PyExtractionMetadata {
             include_run_id,
             tags: tags.unwrap_or_default(),
         };
-        config.validate().map_err(|err| core_err_to_py_err(py, err))?;
+        config
+            .validate()
+            .map_err(|err| core_err_to_py_err(py, err))?;
         Ok(Self { config })
     }
 }

@@ -46,9 +46,7 @@ pub fn build_base_sql(
     match &config.mode {
         SourceMode::Table { schema, table } => {
             let target = quote_table(schema.as_deref(), table);
-            if has_prior_cursor
-                && let Some(ref cursor_col) = config.cursor_column
-            {
+            if has_prior_cursor && let Some(ref cursor_col) = config.cursor_column {
                 Ok(format!(
                     "SELECT * FROM {target} WHERE {} > $1",
                     quote_ident(cursor_col)
@@ -112,11 +110,7 @@ pub enum PgCursorParam {
 impl PgCursorParam {
     /// Convert a persisted JSON `cursor_value` into a typed PostgreSQL parameter
     /// matching the prepared statement's `$1` parameter `pg_type`.
-    pub fn from_json(
-        column: &str,
-        value: &Value,
-        pg_type: &Type,
-    ) -> Result<Self, PostgresError> {
+    pub fn from_json(column: &str, value: &Value, pg_type: &Type) -> Result<Self, PostgresError> {
         let bind_err = |reason: String| PostgresError::CursorBinding {
             column: column.to_string(),
             reason,
@@ -146,10 +140,9 @@ impl PgCursorParam {
                 Ok(Self::Int8(v))
             }
             Type::FLOAT4 => {
-                let v = value
-                    .as_f64()
-                    .filter(|f| f.is_finite())
-                    .ok_or_else(|| bind_err(format!("expected finite float for float4, got {value}")))?;
+                let v = value.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                    bind_err(format!("expected finite float for float4, got {value}"))
+                })?;
                 let narrowed = v as f32;
                 if !narrowed.is_finite() {
                     return Err(bind_err(format!("value {v} out of range for float4")));
@@ -157,29 +150,30 @@ impl PgCursorParam {
                 Ok(Self::Float4(narrowed))
             }
             Type::FLOAT8 => {
-                let v = value
-                    .as_f64()
-                    .filter(|f| f.is_finite())
-                    .ok_or_else(|| bind_err(format!("expected finite float for float8, got {value}")))?;
+                let v = value.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                    bind_err(format!("expected finite float for float8, got {value}"))
+                })?;
                 Ok(Self::Float8(v))
             }
             Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => {
-                let s = value
-                    .as_str()
-                    .ok_or_else(|| bind_err(format!("expected string for {pg_type}, got {value}")))?;
+                let s = value.as_str().ok_or_else(|| {
+                    bind_err(format!("expected string for {pg_type}, got {value}"))
+                })?;
                 Ok(Self::Text(s.to_string()))
             }
             Type::DATE => {
-                let s = value
-                    .as_str()
-                    .ok_or_else(|| bind_err(format!("expected date string for date, got {value}")))?;
+                let s = value.as_str().ok_or_else(|| {
+                    bind_err(format!("expected date string for date, got {value}"))
+                })?;
                 let d = NaiveDate::parse_from_str(s, DATE_FORMAT)
                     .map_err(|err| bind_err(format!("invalid date '{s}': {err}")))?;
                 Ok(Self::Date(d))
             }
             Type::TIMESTAMP => {
                 let s = value.as_str().ok_or_else(|| {
-                    bind_err(format!("expected timestamp string for timestamp, got {value}"))
+                    bind_err(format!(
+                        "expected timestamp string for timestamp, got {value}"
+                    ))
                 })?;
                 let dt = NaiveDateTime::parse_from_str(s, NAIVE_TIMESTAMP_FORMAT)
                     .map_err(|err| bind_err(format!("invalid timestamp '{s}': {err}")))?;
@@ -196,9 +190,9 @@ impl PgCursorParam {
                 Ok(Self::Timestamptz(dt.with_timezone(&Utc)))
             }
             Type::UUID => {
-                let s = value
-                    .as_str()
-                    .ok_or_else(|| bind_err(format!("expected UUID string for uuid, got {value}")))?;
+                let s = value.as_str().ok_or_else(|| {
+                    bind_err(format!("expected UUID string for uuid, got {value}"))
+                })?;
                 let u = Uuid::parse_str(s)
                     .map_err(|err| bind_err(format!("invalid UUID '{s}': {err}")))?;
                 Ok(Self::Uuid(u))

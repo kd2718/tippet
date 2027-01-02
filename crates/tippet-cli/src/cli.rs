@@ -4,7 +4,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Top-level `tippet` command-line interface.
 #[derive(Debug, Parser)]
-#[command(name = "tippet", version, about = "High-performance columnar data integration engine")]
+#[command(
+    name = "tippet",
+    version,
+    about = "High-performance columnar data integration engine"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,

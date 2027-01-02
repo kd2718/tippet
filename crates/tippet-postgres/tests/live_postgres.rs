@@ -113,36 +113,76 @@ async fn live_extract_all_standard_pg_types_and_nulls() {
 
     // Row 0: non-null values across all supported types
     assert_eq!(
-        batch.column(1).as_any().downcast_ref::<Int16Array>().unwrap().value(0),
+        batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .unwrap()
+            .value(0),
         7
     );
     assert_eq!(
-        batch.column(2).as_any().downcast_ref::<Int32Array>().unwrap().value(0),
+        batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0),
         42
     );
     assert_eq!(
-        batch.column(3).as_any().downcast_ref::<Int64Array>().unwrap().value(0),
+        batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
         9_000_000_000
     );
     assert_eq!(
-        batch.column(4).as_any().downcast_ref::<Float32Array>().unwrap().value(0),
+        batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .value(0),
         1.5
     );
     assert!(
-        (batch.column(5).as_any().downcast_ref::<Float64Array>().unwrap().value(0)
+        (batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0)
             - std::f64::consts::PI)
             .abs()
             < 1e-12
     );
     assert!(
-        batch.column(6).as_any().downcast_ref::<BooleanArray>().unwrap().value(0)
+        batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap()
+            .value(0)
     );
     assert_eq!(
-        batch.column(7).as_any().downcast_ref::<StringArray>().unwrap().value(0),
+        batch
+            .column(7)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
         "hello"
     );
     assert_eq!(
-        batch.column(8).as_any().downcast_ref::<StringArray>().unwrap().value(0),
+        batch
+            .column(8)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
         "world"
     );
     assert_eq!(
@@ -159,7 +199,12 @@ async fn live_extract_all_standard_pg_types_and_nulls() {
         123_456_789_000_000i128
     );
     assert_eq!(
-        batch.column(10).as_any().downcast_ref::<Date32Array>().unwrap().value(0),
+        batch
+            .column(10)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap()
+            .value(0),
         20_103
     );
     assert_eq!(
@@ -185,15 +230,30 @@ async fn live_extract_all_standard_pg_types_and_nulls() {
             .value(0)
     );
     assert_eq!(
-        batch.column(13).as_any().downcast_ref::<StringArray>().unwrap().value(0),
+        batch
+            .column(13)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
         "550e8400-e29b-41d4-a716-446655440000"
     );
     assert_eq!(
-        batch.column(14).as_any().downcast_ref::<BinaryArray>().unwrap().value(0),
+        batch
+            .column(14)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap()
+            .value(0),
         &[0xde, 0xad, 0xbe, 0xef]
     );
     assert_eq!(
-        batch.column(15).as_any().downcast_ref::<StringArray>().unwrap().value(0),
+        batch
+            .column(15)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
         r#"{"a":1}"#
     );
     let jsonb_str = batch
@@ -208,7 +268,11 @@ async fn live_extract_all_standard_pg_types_and_nulls() {
     );
 
     // Arrays with embedded NULLs
-    let int_list = batch.column(17).as_any().downcast_ref::<ListArray>().unwrap();
+    let int_list = batch
+        .column(17)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
     let row0_ints = int_list.value(0);
     let row0_ints = row0_ints.as_any().downcast_ref::<Int32Array>().unwrap();
     assert_eq!(row0_ints.len(), 3);
@@ -409,10 +473,8 @@ async fn live_shared_connection_pool_serves_concurrent_pipelines() {
         return;
     };
 
-    let conn = PostgresConnection::new(
-        PostgresConnectionConfig::new(url).with_max_pool_size(4),
-    )
-    .unwrap();
+    let conn =
+        PostgresConnection::new(PostgresConnectionConfig::new(url).with_max_pool_size(4)).unwrap();
 
     let actors = conn
         .source(PostgresSourceConfig::table("actor").with_schema("public"))
@@ -502,7 +564,10 @@ async fn live_postgres_state_store_auto_creates_table_upserts_and_isolates_pipel
     // Persist cursors with both non-null and null cursor_value and verify accurate round-trip.
     let orders_v1 = Cursor {
         pipeline_id: "orders".into(),
-        last_extracted_at: Utc.timestamp_opt(1_700_000_100, 123_456_000).single().unwrap(),
+        last_extracted_at: Utc
+            .timestamp_opt(1_700_000_100, 123_456_000)
+            .single()
+            .unwrap(),
         cursor_value: Some(json!(100)),
     };
     let events_v1 = Cursor {
@@ -538,10 +603,8 @@ async fn live_postgres_state_store_concurrent_upserts_and_default_table() {
         return;
     };
 
-    let conn = PostgresConnection::new(
-        PostgresConnectionConfig::new(&url).with_max_pool_size(8),
-    )
-    .unwrap();
+    let conn =
+        PostgresConnection::new(PostgresConnectionConfig::new(&url).with_max_pool_size(8)).unwrap();
 
     // Default table name (`_tippet_state`) is auto-created on initialization.
     let store = Arc::new(
@@ -601,18 +664,15 @@ async fn live_pipeline_with_shared_postgres_connection_and_postgres_state_store(
     };
 
     let table = format!("_tippet_pipeline_state_{}", Uuid::new_v4().simple());
-    let conn = PostgresConnection::new(
-        PostgresConnectionConfig::new(&url).with_max_pool_size(4),
-    )
-    .unwrap();
+    let conn =
+        PostgresConnection::new(PostgresConnectionConfig::new(&url).with_max_pool_size(4)).unwrap();
     let state_store = Arc::new(
         conn.state_store(PostgresStateStoreConfig::new(&table))
             .await
             .unwrap(),
     );
 
-    let state_cfg = StateConfig::enabled("pagila-actors-pg-state")
-        .with_cursor_column("actor_id");
+    let state_cfg = StateConfig::enabled("pagila-actors-pg-state").with_cursor_column("actor_id");
 
     // Run 1: extracts all actors and persists max actor_id in PostgresStateStore.
     let source1 = conn

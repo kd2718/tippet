@@ -6,7 +6,9 @@ use pyo3::exceptions::{PyStopIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
-use tippet_core::{Error as CoreError, ExtractOptions, RecordBatchStream, Result, Source, async_trait};
+use tippet_core::{
+    Error as CoreError, ExtractOptions, RecordBatchStream, Result, Source, async_trait,
+};
 use tokio::sync::mpsc;
 
 use crate::arrow_bridge::{ImportedArrow, import_arrow_from_py, import_schema_from_py};
@@ -161,7 +163,10 @@ enum NextItem {
     Done,
 }
 
-fn pull_next_item(py: Python<'_>, iter_obj: &Py<PyAny>) -> std::result::Result<NextItem, CoreError> {
+fn pull_next_item(
+    py: Python<'_>,
+    iter_obj: &Py<PyAny>,
+) -> std::result::Result<NextItem, CoreError> {
     let iter = iter_obj.bind(py);
     let item = match iter.call_method0("__next__") {
         Ok(val) => val,

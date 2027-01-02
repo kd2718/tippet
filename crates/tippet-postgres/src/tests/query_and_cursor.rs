@@ -51,7 +51,8 @@ fn table_mode_appends_where_clause_when_cursor_is_present() {
 
 #[test]
 fn query_mode_trims_whitespace_and_trailing_semicolon() {
-    let cfg = PostgresSourceConfig::query("  SELECT film_id, title FROM film WHERE active = true;  ");
+    let cfg =
+        PostgresSourceConfig::query("  SELECT film_id, title FROM film WHERE active = true;  ");
     assert_eq!(
         build_base_sql(&cfg, false).unwrap(),
         "SELECT film_id, title FROM film WHERE active = true"
@@ -92,8 +93,7 @@ fn wrap_sql_with_text_casts_casts_only_unknown_columns() {
     );
 
     // Trailing SQL line comments must not swallow the closing subquery parenthesis.
-    let commented =
-        wrap_sql_with_text_casts("SELECT * FROM film -- latest films", &plan).unwrap();
+    let commented = wrap_sql_with_text_casts("SELECT * FROM film -- latest films", &plan).unwrap();
     assert!(commented.ends_with("SELECT * FROM film -- latest films\n) AS _tippet_src"));
 }
 
@@ -211,7 +211,5 @@ fn connection_config_validation_rejects_invalid_settings() {
         )
         .is_err()
     );
-    assert!(
-        PostgresConnection::new(PostgresConnectionConfig::new("not a valid ::: url")).is_err()
-    );
+    assert!(PostgresConnection::new(PostgresConnectionConfig::new("not a valid ::: url")).is_err());
 }

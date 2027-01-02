@@ -286,10 +286,7 @@ impl ToSql for PgNumeric {
 }
 
 impl<'a> FromSql<'a> for PgNumeric {
-    fn from_sql(
-        _ty: &Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
         if raw.len() < 8 {
             return Err(format!(
                 "invalid PostgreSQL numeric payload: expected at least 8 bytes, got {}",

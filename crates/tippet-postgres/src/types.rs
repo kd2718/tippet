@@ -58,9 +58,7 @@ impl PgScalarKind {
             Self::Float8 => DataType::Float64,
             Self::Bool => DataType::Boolean,
             Self::Text | Self::Uuid | Self::Json | Self::Jsonb => DataType::Utf8,
-            Self::Numeric => {
-                DataType::Decimal128(DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE)
-            }
+            Self::Numeric => DataType::Decimal128(DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE),
             Self::Date => DataType::Date32,
             Self::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
             Self::Timestamptz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),

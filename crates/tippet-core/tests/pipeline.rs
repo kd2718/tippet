@@ -695,7 +695,10 @@ async fn pipeline_config_validate_source_enforces_metadata_before_cursor() {
     // Inactive metadata and state ignore colliding/missing columns
     let (src, _, _) = TrackingValidationSource::static_with(Arc::clone(&colliding_schema));
     assert_eq!(
-        PipelineConfig::default().validate_source(&src).await.unwrap(),
+        PipelineConfig::default()
+            .validate_source(&src)
+            .await
+            .unwrap(),
         Some(colliding_schema)
     );
     let inactive_with_bad_fields = PipelineConfig {

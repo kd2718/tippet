@@ -124,7 +124,10 @@ compression = "zstd"
             .get(key)
             .and_then(|v| v.as_u64())
             .unwrap_or_else(|| panic!("expected numeric '{key}' in summary log: {summary_log}"));
-        assert!(val > 0, "expected '{key}' > 0 in summary log: {summary_log}");
+        assert!(
+            val > 0,
+            "expected '{key}' > 0 in summary log: {summary_log}"
+        );
     }
     assert!(
         summary_log["fields"]
@@ -136,14 +139,20 @@ compression = "zstd"
 
     let actor_batches = read_parquet_batches(&out_dir.join("actor"));
     let actor_rows: usize = actor_batches.iter().map(|b| b.num_rows()).sum();
-    assert!(actor_rows >= 10, "expected >= 10 actor rows, got {actor_rows}");
+    assert!(
+        actor_rows >= 10,
+        "expected >= 10 actor rows, got {actor_rows}"
+    );
     let actor_schema = actor_batches[0].schema();
     assert!(actor_schema.index_of(EXTRACTED_AT_COLUMN).is_ok());
     assert!(actor_schema.index_of(RUN_ID_COLUMN).is_ok());
 
     let lang_batches = read_parquet_batches(&out_dir.join("language"));
     let lang_rows: usize = lang_batches.iter().map(|b| b.num_rows()).sum();
-    assert!(lang_rows >= 6, "expected >= 6 language rows, got {lang_rows}");
+    assert!(
+        lang_rows >= 6,
+        "expected >= 6 language rows, got {lang_rows}"
+    );
 }
 
 #[test]
@@ -208,7 +217,10 @@ write_mode = "append"
     let state1: Value =
         serde_json::from_str(&fs::read_to_string(&state_path).expect("read state")).expect("json");
     let cursor1 = state1["actors"]["cursor_value"].clone();
-    assert!(!cursor1.is_null(), "expected non-null cursor_value in {state1}");
+    assert!(
+        !cursor1.is_null(),
+        "expected non-null cursor_value in {state1}"
+    );
 
     // Run 2: extracts 0 new rows and preserves cursor
     let run2 = tippet_bin()
@@ -315,8 +327,8 @@ write_mode = "append"
             .await
             .map_err(|e| format!("query state table: {e}"))?;
         let cursor_text: String = row.get(0);
-        let cursor_json: Value = serde_json::from_str(&cursor_text)
-            .map_err(|e| format!("parse cursor JSON: {e}"))?;
+        let cursor_json: Value =
+            serde_json::from_str(&cursor_text).map_err(|e| format!("parse cursor JSON: {e}"))?;
         if cursor_json["cursor_value"].is_null() {
             return Err(format!(
                 "expected non-null cursor_value in Postgres state table, got {cursor_json:?}"

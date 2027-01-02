@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use tippet_cli::config::{
-    ResolvedStateBackend, filter_pipelines, load_config_from_str,
-};
+use tippet_cli::config::{ResolvedStateBackend, filter_pipelines, load_config_from_str};
 use tippet_cli::error::CliError;
 use tippet_core::{DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, DEFAULT_STATE_FILE_PATH};
 use tippet_postgres::{DEFAULT_STATE_TABLE, UnknownTypePolicy};
@@ -174,7 +172,11 @@ path = "/tmp/warehouse"
     assert_eq!(pipelines[0].source.table.as_deref(), Some("actor"));
     assert_eq!(pipelines[0].source.schema.as_deref(), Some("public"));
     assert_eq!(
-        pipelines[0].sink.settings.get("path").and_then(|v| v.as_str()),
+        pipelines[0]
+            .sink
+            .settings
+            .get("path")
+            .and_then(|v| v.as_str()),
         Some("/tmp/warehouse/actor")
     );
     assert_eq!(
@@ -185,13 +187,20 @@ path = "/tmp/warehouse"
             table: DEFAULT_STATE_TABLE.into(),
         }
     );
-    assert_eq!(pipelines[0].state.pipeline_id.as_deref(), Some("pagila.actor"));
+    assert_eq!(
+        pipelines[0].state.pipeline_id.as_deref(),
+        Some("pagila.actor")
+    );
 
     assert_eq!(pipelines[1].name, "pagila.analytics.rental");
     assert_eq!(pipelines[1].source.schema.as_deref(), Some("analytics"));
     assert_eq!(pipelines[1].source.table.as_deref(), Some("rental"));
     assert_eq!(
-        pipelines[1].sink.settings.get("path").and_then(|v| v.as_str()),
+        pipelines[1]
+            .sink
+            .settings
+            .get("path")
+            .and_then(|v| v.as_str()),
         Some("/tmp/warehouse/rental")
     );
 
@@ -241,7 +250,12 @@ connection = "pg"
 type = "parquet"
 path = "/tmp/out.parquet"
 "#;
-    assert!(load_config_from_str(single_file, &env).unwrap().expand().is_err());
+    assert!(
+        load_config_from_str(single_file, &env)
+            .unwrap()
+            .expand()
+            .is_err()
+    );
 
     // Multi-table with explicit state.pipeline_id
     let explicit_pid = r#"
@@ -259,7 +273,12 @@ path = "/tmp/out"
 enabled = true
 pipeline_id = "shared"
 "#;
-    assert!(load_config_from_str(explicit_pid, &env).unwrap().expand().is_err());
+    assert!(
+        load_config_from_str(explicit_pid, &env)
+            .unwrap()
+            .expand()
+            .is_err()
+    );
 
     // Conflicting source.cursor_column and state.cursor_column
     let conflicting_cursor = r#"
@@ -723,7 +742,12 @@ max_rows_per_file = 2
 
     let store = FileStateStore::new(&state_file);
     assert_eq!(
-        store.get("demo.orders").await.unwrap().unwrap().cursor_value,
+        store
+            .get("demo.orders")
+            .await
+            .unwrap()
+            .unwrap()
+            .cursor_value,
         Some(serde_json::json!(5))
     );
     assert_eq!(
@@ -800,9 +824,30 @@ path = "{}"
         .expect("runner returns report with per-pipeline outcomes");
     assert!(iso_report.any_failed());
     assert_eq!(iso_report.outcomes.len(), 3);
-    assert!(iso_report.outcomes.iter().find(|o| o.name == "good1").unwrap().succeeded);
-    assert!(!iso_report.outcomes.iter().find(|o| o.name == "bad").unwrap().succeeded);
-    assert!(iso_report.outcomes.iter().find(|o| o.name == "good2").unwrap().succeeded);
+    assert!(
+        iso_report
+            .outcomes
+            .iter()
+            .find(|o| o.name == "good1")
+            .unwrap()
+            .succeeded
+    );
+    assert!(
+        !iso_report
+            .outcomes
+            .iter()
+            .find(|o| o.name == "bad")
+            .unwrap()
+            .succeeded
+    );
+    assert!(
+        iso_report
+            .outcomes
+            .iter()
+            .find(|o| o.name == "good2")
+            .unwrap()
+            .succeeded
+    );
     assert_eq!(read_parquet_row_count(&out_dir.join("good1")), 2);
     assert_eq!(read_parquet_row_count(&out_dir.join("good2")), 1);
     assert!(!out_dir.join("bad").exists());
@@ -898,7 +943,10 @@ fn cli_help_lists_expected_flags() {
     let top = tippet_bin().arg("--help").output().expect("run --help");
     assert!(top.status.success());
     let top_out = String::from_utf8_lossy(&top.stdout);
-    assert!(top_out.contains("run"), "expected 'run' subcommand in: {top_out}");
+    assert!(
+        top_out.contains("run"),
+        "expected 'run' subcommand in: {top_out}"
+    );
 
     let run = tippet_bin()
         .args(["run", "--help"])
@@ -967,9 +1015,14 @@ path = "/tmp/out"
         .lines()
         .chain(String::from_utf8_lossy(&missing_env.stderr).lines())
         .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("invalid JSON log line '{l}': {e}")))
+        .map(|l| {
+            serde_json::from_str(l).unwrap_or_else(|e| panic!("invalid JSON log line '{l}': {e}"))
+        })
         .collect();
-    assert!(!json_lines.is_empty(), "expected at least one JSON log line");
+    assert!(
+        !json_lines.is_empty(),
+        "expected at least one JSON log line"
+    );
 
     // Unknown --only pipeline
     let valid_cfg = tmp.path().join("valid.toml");
@@ -992,12 +1045,7 @@ path = "/tmp/out"
     .unwrap();
 
     let bad_only = tippet_bin()
-        .args([
-            "run",
-            valid_cfg.to_str().unwrap(),
-            "--only",
-            "nonexistent",
-        ])
+        .args(["run", valid_cfg.to_str().unwrap(), "--only", "nonexistent"])
         .output()
         .expect("run unknown --only");
     assert_eq!(bad_only.status.code(), Some(2));
@@ -1083,7 +1131,8 @@ path = "{}"
 }
 
 #[test]
-fn state_backend_implies_enabled_unless_explicitly_disabled_and_extraction_metadata_overrides_merge() {
+fn state_backend_implies_enabled_unless_explicitly_disabled_and_extraction_metadata_overrides_merge()
+ {
     let raw = r#"
 [state]
 backend = "file"
@@ -1140,11 +1189,19 @@ enabled = false
     assert!(expanded[0].extraction_metadata.include_extracted_at);
     assert!(!expanded[0].extraction_metadata.include_run_id);
     assert_eq!(
-        expanded[0].extraction_metadata.tags.get("env").map(String::as_str),
+        expanded[0]
+            .extraction_metadata
+            .tags
+            .get("env")
+            .map(String::as_str),
         Some("staging")
     );
     assert_eq!(
-        expanded[0].extraction_metadata.tags.get("team").map(String::as_str),
+        expanded[0]
+            .extraction_metadata
+            .tags
+            .get("team")
+            .map(String::as_str),
         Some("data")
     );
 
@@ -1204,7 +1261,9 @@ connection = "pg"
 path = "/tmp/out"
 "#;
     let cfg = load_config_from_str(raw, &lookup_from(&[])).expect("parse");
-    let err = cfg.expand().expect_err("must reject mismatched sink connection");
+    let err = cfg
+        .expand()
+        .expect_err("must reject mismatched sink connection");
     assert!(err.to_string().contains("does not match connection 'pg'"));
 }
 
@@ -1286,7 +1345,11 @@ path = "{}"
     );
 
     let cfg = load_config_from_str(&raw, &lookup_from(&[])).expect("parse");
-    let schema = Arc::new(Schema::new(vec![Field::new("flag", DataType::Boolean, false)]));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "flag",
+        DataType::Boolean,
+        false,
+    )]));
     let batch = RecordBatch::try_new(
         schema,
         vec![Arc::new(arrow_array::BooleanArray::from(vec![true]))],
