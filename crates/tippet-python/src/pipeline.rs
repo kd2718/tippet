@@ -5,15 +5,17 @@ use std::time::Instant;
 use pyo3::prelude::*;
 use tippet_core::{
     DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, ExtractionMetadataConfig, Pipeline as CorePipeline,
-    PipelineConfig, StateStore,
+    PipelineConfig, Source, StateStore,
 };
 use tippet_parquet::ParquetSink;
 use tokio::runtime::Runtime;
 
-use crate::error::core_err_to_py_err;
+use crate::async_source::AsyncCleanupHandle;
+use crate::error::{ConfigError, core_err_to_py_err};
 use crate::parquet::PyParquetSink;
+use crate::postgres::PyPostgresSource;
 use crate::source::PySourceAdapter;
-use crate::state::{PyCursor, PyFileStateStore, PyStateConfig};
+use crate::state::{PyCursor, PyStateConfig, extract_state_store};
 
 pub(crate) fn runtime() -> PyResult<&'static Runtime> {
     static RT: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
@@ -109,6 +111,18 @@ pub struct PyPipeline {
     state_store: Option<Arc<dyn StateStore>>,
 }
 
+fn prepare_source(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+) -> PyResult<(Box<dyn Source>, Option<AsyncCleanupHandle>)> {
+    if let Ok(pg_source) = source.extract::<PyRef<'_, PyPostgresSource>>() {
+        return Ok((Box::new(pg_source.source.clone()), None));
+    }
+    let adapter = PySourceAdapter::prepare(py, source)?;
+    let cleanup = adapter.cleanup_handle();
+    Ok((Box::new(adapter), Some(cleanup)))
+}
+
 #[pymethods]
 impl PyPipeline {
     #[new]
@@ -130,8 +144,19 @@ impl PyPipeline {
         buffer_size: usize,
         extraction_metadata: Option<&PyExtractionMetadata>,
         state: Option<&PyStateConfig>,
-        state_store: Option<&PyFileStateStore>,
-    ) -> Self {
+        state_store: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let attached_store = state.and_then(PyStateConfig::as_state_store);
+        let explicit_store = extract_state_store(state_store)?;
+        let resolved_store = match (attached_store, explicit_store) {
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::new_err(
+                    "specify the state store either via StateConfig(backend=...) or Pipeline(state_store=...), not both",
+                ));
+            }
+            (Some(s), None) | (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
         let config = PipelineConfig {
             batch_size,
             buffer_size,
@@ -140,12 +165,12 @@ impl PyPipeline {
                 .unwrap_or_default(),
             state: state.map(|s| s.config.clone()).unwrap_or_default(),
         };
-        Self {
+        Ok(Self {
             source,
             sink: sink.clone(),
             config,
-            state_store: state_store.map(PyFileStateStore::as_state_store),
-        }
+            state_store: resolved_store,
+        })
     }
 
     /// Validate static configuration (and upfront schema when provided by the
@@ -155,11 +180,10 @@ impl PyPipeline {
     /// or `None` for dynamic-schema sources.
     fn validate(&self, py: Python<'_>) -> PyResult<Option<usize>> {
         self.validate_static_config(py)?;
-        let source_bound = self.source.bind(py);
-        let adapter = PySourceAdapter::prepare(py, source_bound)?;
+        let (source, _cleanup) = prepare_source(py, self.source.bind(py))?;
         let rt = runtime()?;
         let schema = py
-            .detach(|| rt.block_on(self.config.validate_source(&adapter)))
+            .detach(|| rt.block_on(self.config.validate_source(source.as_ref())))
             .map_err(|err| core_err_to_py_err(py, err))?;
         Ok(schema.map(|s| s.fields().len()))
     }
@@ -169,9 +193,7 @@ impl PyPipeline {
         let start = Instant::now();
         self.validate_static_config(py)?;
 
-        let source_bound = self.source.bind(py);
-        let adapter = PySourceAdapter::prepare(py, source_bound)?;
-        let cleanup = adapter.cleanup_handle();
+        let (source, cleanup) = prepare_source(py, self.source.bind(py))?;
         let sink = ParquetSink::new(self.sink.config.clone())
             .map_err(|err| core_err_to_py_err(py, err))?;
         let stats_handle = sink.stats_handle();
@@ -180,13 +202,15 @@ impl PyPipeline {
         let rt = runtime()?;
 
         let result = py.detach(move || {
-            let mut pipeline = CorePipeline::new(Box::new(adapter), Box::new(sink), config);
+            let mut pipeline = CorePipeline::new(source, Box::new(sink), config);
             if let Some(store) = state_store {
                 pipeline = pipeline.with_state_store(store);
             }
             rt.block_on(async move {
                 let res = pipeline.run().await;
-                cleanup.close_async().await;
+                if let Some(handle) = cleanup {
+                    handle.close_async().await;
+                }
                 res
             })
         });

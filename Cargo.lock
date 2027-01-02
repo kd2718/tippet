@@ -1628,6 +1628,7 @@ dependencies = [
  "serde_json",
  "tippet-core",
  "tippet-parquet",
+ "tippet-postgres",
  "tokio",
  "tracing",
  "tracing-subscriber",
