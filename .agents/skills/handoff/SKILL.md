@@ -5,7 +5,9 @@ argument-hint: "What will the next session be used for?"
 disable-model-invocation: true
 ---
 
-Write a handoff document summarising the current conversation so a fresh agent can continue the work. Save to the temporary directory of the user's OS (`$TMPDIR`, else `/tmp`; `%TEMP%` on Windows) - not the current workspace.
+Write a handoff document summarising the current conversation so a fresh agent can continue the work. Save it to `.local/handoff-<slug>-<YYYYMMDD-HHMMSS>.md` at the repository root (creating `.local/` if needed).
+
+Before saving, verify `.local/` is ignored by git (via `.gitignore` or `.git/info/exclude`). If it is not ignored, append `/.local/` to `.git/info/exclude` (prefer `.git/info/exclude` over modifying `.gitignore` unless the user asks). Never commit files under `.local/`.
 
 Start the document with the date and time you wrote it, and tell the next agent that every claim was true then but may have moved on: check any state (branches, PRs, issues) before acting on it.
 
