@@ -517,6 +517,7 @@ impl std::error::Error for FakeErr {}
 struct FakeTableSource {
     batches: Vec<RecordBatch>,
     fail_table: bool,
+    dynamic_schema: bool,
     delay: Duration,
     schema_calls: Arc<AtomicUsize>,
     extract_calls: Arc<AtomicUsize>,
@@ -524,8 +525,15 @@ struct FakeTableSource {
 
 #[async_trait]
 impl Source for FakeTableSource {
+    fn has_static_schema(&self) -> bool {
+        !self.dynamic_schema
+    }
+
     async fn schema(&self) -> tippet_core::Result<SchemaRef> {
         self.schema_calls.fetch_add(1, Ordering::SeqCst);
+        if self.dynamic_schema {
+            panic!("schema() must not be called for dynamic-schema Source");
+        }
         Ok(self
             .batches
             .first()
@@ -563,6 +571,7 @@ impl Source for FakeTableSource {
 struct FakeSourceFactory {
     tables: HashMap<String, Vec<RecordBatch>>,
     fail_tables: Vec<String>,
+    dynamic_tables: Vec<String>,
     delays: HashMap<String, Duration>,
     schema_calls: Arc<AtomicUsize>,
     extract_calls: Arc<AtomicUsize>,
@@ -574,6 +583,7 @@ impl FakeSourceFactory {
         Self {
             tables,
             fail_tables: Vec::new(),
+            dynamic_tables: Vec::new(),
             delays: HashMap::new(),
             schema_calls: Arc::new(AtomicUsize::new(0)),
             extract_calls: Arc::new(AtomicUsize::new(0)),
@@ -600,10 +610,12 @@ impl ConnectorFactory for FakeSourceFactory {
         self.started.lock().unwrap().push(table.clone());
         let batches = self.tables.get(&table).cloned().unwrap_or_default();
         let fail_table = self.fail_tables.contains(&table);
+        let dynamic_schema = self.dynamic_tables.contains(&table);
         let delay = self.delays.get(&table).copied().unwrap_or(Duration::ZERO);
         Ok(Box::new(FakeTableSource {
             batches,
             fail_table,
+            dynamic_schema,
             delay,
             schema_calls: Arc::clone(&self.schema_calls),
             extract_calls: Arc::clone(&self.extract_calls),
@@ -1300,5 +1312,125 @@ path = "{}"
     assert!(
         err.contains("unsupported data type"),
         "expected unsupported data type error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn dry_run_skips_schema_discovery_for_dynamic_schema_source() {
+    let tmp = TempDir::new().expect("temp dir");
+    let out_dir = tmp.path().join("out");
+    let state_file = tmp.path().join("state.json");
+    let raw = format!(
+        r#"
+[state]
+backend = "file"
+path = "{}"
+
+[extraction_metadata]
+enabled = true
+
+[[pipelines]]
+name = "dyn_src"
+[pipelines.source]
+type = "fake"
+table = "events"
+cursor_column = "id"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+"#,
+        state_file.display(),
+        out_dir.display()
+    );
+
+    let cfg = load_config_from_str(&raw, &lookup_from(&[])).expect("parse");
+    let mut tables = HashMap::new();
+    tables.insert("events".into(), vec![fake_batch(&[1], &["a"])]);
+    let mut factory = FakeSourceFactory::new(tables);
+    factory.dynamic_tables.push("events".into());
+    let schema_calls = Arc::clone(&factory.schema_calls);
+    let extract_calls = Arc::clone(&factory.extract_calls);
+    let mut reg = ConnectorRegistry::with_builtins();
+    reg.register(Arc::new(factory));
+
+    let report = execute_run(
+        &cfg,
+        &reg,
+        &RunOptions {
+            dry_run: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("dry run should succeed for dynamic-schema source");
+    assert!(!report.any_failed());
+    assert_eq!(report.outcomes.len(), 1);
+    assert!(report.outcomes[0].succeeded);
+    assert_eq!(report.outcomes[0].columns, None);
+    assert_eq!(schema_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(extract_calls.load(Ordering::SeqCst), 0);
+    assert!(!out_dir.exists());
+    assert!(!state_file.exists());
+}
+
+#[tokio::test]
+async fn dry_run_prefers_extraction_metadata_collision_over_cursor_error() {
+    let tmp = TempDir::new().expect("temp dir");
+    let raw = format!(
+        r#"
+[state]
+backend = "file"
+path = "{}"
+
+[extraction_metadata]
+enabled = true
+
+[[pipelines]]
+name = "collision"
+[pipelines.source]
+type = "fake"
+table = "colliding"
+cursor_column = "missing_col"
+[pipelines.sink]
+type = "parquet"
+path = "{}"
+"#,
+        tmp.path().join("state.json").display(),
+        tmp.path().join("out").display()
+    );
+
+    let cfg = load_config_from_str(&raw, &lookup_from(&[])).expect("parse");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(tippet_core::RUN_ID_COLUMN, DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(StringArray::from(vec![Some("existing")])),
+        ],
+    )
+    .unwrap();
+    let mut tables = HashMap::new();
+    tables.insert("colliding".into(), vec![batch]);
+    let mut reg = ConnectorRegistry::with_builtins();
+    reg.register(Arc::new(FakeSourceFactory::new(tables)));
+
+    let report = execute_run(
+        &cfg,
+        &reg,
+        &RunOptions {
+            dry_run: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("dry run returns report");
+    assert!(report.any_failed());
+    let err = report.outcomes[0].error.as_deref().unwrap_or("");
+    assert!(
+        err.contains(tippet_core::RUN_ID_COLUMN) && err.contains("collides"),
+        "expected extraction metadata collision error, got: {err}"
     );
 }

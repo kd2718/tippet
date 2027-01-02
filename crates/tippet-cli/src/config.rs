@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tippet_core::{
     DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, DEFAULT_STATE_FILE_PATH, ExtractionMetadataConfig,
-    StateBackend, StateConfig,
+    PipelineConfig, StateBackend, StateConfig,
 };
 use tippet_postgres::{DEFAULT_STATE_TABLE, PostgresStateStoreConfig, UnknownTypePolicy};
 
@@ -251,6 +251,19 @@ pub struct ResolvedPipeline {
     pub sink: ResolvedSink,
     pub state: ResolvedStateConfig,
     pub extraction_metadata: ExtractionMetadataConfig,
+}
+
+impl ResolvedPipeline {
+    /// Convert to the `tippet_core::PipelineConfig` passed into `Pipeline::new`
+    /// and `PipelineConfig::validate*`.
+    pub fn to_pipeline_config(&self) -> PipelineConfig {
+        PipelineConfig {
+            batch_size: self.batch_size,
+            buffer_size: self.buffer_size,
+            extraction_metadata: self.extraction_metadata.clone(),
+            state: self.state.to_core_config(),
+        }
+    }
 }
 
 /// Load and interpolate a TOML configuration file using process environment variables.
