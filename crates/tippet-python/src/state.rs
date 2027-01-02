@@ -144,24 +144,24 @@ enum ExtractedStore {
 }
 
 impl ExtractedStore {
+    fn from_py(obj: &Bound<'_, PyAny>) -> Option<Self> {
+        if let Ok(file_store) = obj.extract::<PyRef<'_, PyFileStateStore>>() {
+            return Some(Self::File {
+                path: file_store.store.path().to_path_buf(),
+                store: file_store.as_state_store(),
+            });
+        }
+        if let Ok(pg_store) = obj.extract::<PyRef<'_, PyPostgresStateStore>>() {
+            return Some(Self::Postgres(pg_store.as_state_store()));
+        }
+        None
+    }
+
     fn into_state_store(self) -> Arc<dyn StateStore> {
         match self {
             Self::File { store, .. } | Self::Postgres(store) => store,
         }
     }
-}
-
-fn downcast_state_store(obj: &Bound<'_, PyAny>) -> Option<ExtractedStore> {
-    if let Ok(file_store) = obj.extract::<PyRef<'_, PyFileStateStore>>() {
-        return Some(ExtractedStore::File {
-            path: file_store.store.path().to_path_buf(),
-            store: file_store.as_state_store(),
-        });
-    }
-    if let Ok(pg_store) = obj.extract::<PyRef<'_, PyPostgresStateStore>>() {
-        return Some(ExtractedStore::Postgres(pg_store.as_state_store()));
-    }
-    None
 }
 
 struct ParsedBackend {
@@ -170,61 +170,72 @@ struct ParsedBackend {
     store: Option<Arc<dyn StateStore>>,
 }
 
-fn parse_backend_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<ParsedBackend> {
-    let Some(obj) = obj else {
-        return Ok(ParsedBackend {
-            backend: StateBackend::File {
-                path: PathBuf::from(DEFAULT_STATE_FILE_PATH),
-            },
+impl ParsedBackend {
+    fn default_file() -> Self {
+        Self {
+            backend: StateBackend::default(),
             kind: StateBackendKind::File,
             store: None,
-        });
-    };
-    if obj.is_none() {
-        return Ok(ParsedBackend {
+        }
+    }
+
+    fn none() -> Self {
+        Self {
             backend: StateBackend::None,
             kind: StateBackendKind::None,
             store: None,
-        });
+        }
     }
 
-    if let Ok(value) = obj.extract::<String>() {
-        return match value.to_ascii_lowercase().as_str() {
-            "file" => Ok(ParsedBackend {
-                backend: StateBackend::File {
-                    path: PathBuf::from(DEFAULT_STATE_FILE_PATH),
-                },
-                kind: StateBackendKind::File,
-                store: None,
-            }),
-            "none" => Ok(ParsedBackend {
-                backend: StateBackend::None,
-                kind: StateBackendKind::None,
-                store: None,
-            }),
-            "postgres" => Err(ConfigError::new_err(
-                "backend='postgres' requires a PostgresStateStore instance from PostgresConnection.state_store(...)",
-            )),
-            other => Err(ConfigError::new_err(format!(
-                "invalid state backend '{other}'; expected 'file', 'none', or a StateStore instance"
-            ))),
-        };
-    }
-
-    match downcast_state_store(obj) {
-        Some(ExtractedStore::File { path, store }) => Ok(ParsedBackend {
-            backend: StateBackend::File { path },
-            kind: StateBackendKind::File,
-            store: Some(store),
-        }),
-        Some(ExtractedStore::Postgres(store)) => Ok(ParsedBackend {
+    fn postgres(store: Arc<dyn StateStore>) -> Self {
+        Self {
+            // Keep `StateConfig::is_active()` true; `CorePipeline::with_state_store`
+            // overrides the backend with the injected `PostgresStateStore`.
             backend: StateBackend::default(),
             kind: StateBackendKind::Postgres,
             store: Some(store),
-        }),
-        None => Err(ConfigError::new_err(
-            "invalid state backend; expected 'file', 'none', FileStateStore, or PostgresStateStore",
-        )),
+        }
+    }
+
+    fn from_store(extracted: ExtractedStore) -> Self {
+        match extracted {
+            ExtractedStore::File { path, store } => Self {
+                backend: StateBackend::File { path },
+                kind: StateBackendKind::File,
+                store: Some(store),
+            },
+            ExtractedStore::Postgres(store) => Self::postgres(store),
+        }
+    }
+
+    fn from_py_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let Some(obj) = obj else {
+            return Ok(Self::default_file());
+        };
+        if obj.is_none() {
+            return Ok(Self::none());
+        }
+
+        if let Ok(value) = obj.extract::<String>() {
+            return match value.to_ascii_lowercase().as_str() {
+                "file" => Ok(Self::default_file()),
+                "none" => Ok(Self::none()),
+                "postgres" => Err(ConfigError::new_err(
+                    "backend='postgres' requires a PostgresStateStore instance from PostgresConnection.state_store(...)",
+                )),
+                other => Err(ConfigError::new_err(format!(
+                    "invalid state backend '{other}'; expected 'file', 'none', FileStateStore, or PostgresStateStore"
+                ))),
+            };
+        }
+
+        ExtractedStore::from_py(obj)
+            .map(Self::from_store)
+            .ok_or_else(|| {
+                ConfigError::new_err(
+                    "invalid state backend; expected 'file', 'none', FileStateStore, or PostgresStateStore",
+                )
+            })
     }
 }
 
@@ -237,7 +248,7 @@ pub(crate) fn extract_state_store(
     if obj.is_none() {
         return Ok(None);
     }
-    downcast_state_store(obj)
+    ExtractedStore::from_py(obj)
         .map(|extracted| Some(extracted.into_state_store()))
         .ok_or_else(|| {
             ConfigError::new_err(
@@ -310,7 +321,7 @@ impl PyStateConfig {
                 }
             }
         }
-        let parsed = parse_backend_arg(backend_arg.as_ref())?;
+        let parsed = ParsedBackend::from_py_arg(backend_arg.as_ref())?;
         let config = StateConfig {
             enabled,
             pipeline_id,

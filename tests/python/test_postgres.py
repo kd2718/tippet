@@ -187,6 +187,8 @@ def test_table_sources_expands_qualified_and_unqualified_names() -> None:
         (["a.b.c"], {}),
         (["actor"], {"schema": ""}),
         (["actor"], {"schema": "   "}),
+        (["public.actor"], {"schema": ""}),
+        (["public.actor"], {"schema": "   "}),
         (["actor"], {"cursor_column": ""}),
         (["actor"], {"unknown_types": "drop"}),
     ],
@@ -243,6 +245,12 @@ def test_state_config_default_and_explicit_none_backend() -> None:
 
     none_cfg = tippet.StateConfig(pipeline_id="orders", backend=None)
     assert none_cfg.backend == "none"
+
+    with pytest.raises(tippet.ConfigError, match="FileStateStore"):
+        tippet.StateConfig(pipeline_id="orders", backend="invalid")
+
+    with pytest.raises(tippet.ConfigError):
+        tippet.StateConfig(pipeline_id="orders", backend=123)
 
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         tippet.StateConfig(pipeline_id="orders", unknown_opt=True)  # type: ignore[call-arg]

@@ -47,7 +47,7 @@ fn split_qualified_table(raw: &str) -> PyResult<(Option<&str>, &str)> {
     }
     let mut parts = trimmed.split('.');
     match (parts.next(), parts.next(), parts.next()) {
-        (Some(table), None, None) if !table.trim().is_empty() => Ok((None, table.trim())),
+        (Some(table), None, None) => Ok((None, table)),
         (Some(schema), Some(table), None)
             if !schema.trim().is_empty() && !table.trim().is_empty() =>
         {
@@ -64,9 +64,8 @@ fn build_source_config(
     query: Option<String>,
     schema: Option<String>,
     cursor_column: Option<String>,
-    unknown_types: &str,
+    policy: UnknownTypePolicy,
 ) -> PyResult<PostgresSourceConfig> {
-    let policy = parse_unknown_types(unknown_types)?;
     let mut config = match (table, query) {
         (Some(_), Some(_)) => {
             return Err(ConfigError::new_err(
@@ -118,9 +117,7 @@ fn build_state_store_config(
     if let Some(s) = schema {
         config = config.with_schema(s);
     }
-    config
-        .validate()
-        .map_err(|err| ConfigError::new_err(err.to_string()))?;
+    config.validate().map_err(pg_state_store_err_to_py_err)?;
     Ok(config)
 }
 
@@ -193,7 +190,8 @@ impl PyPostgresConnection {
         cursor_column: Option<String>,
         unknown_types: &str,
     ) -> PyResult<PyPostgresSource> {
-        let config = build_source_config(table, query, schema, cursor_column, unknown_types)?;
+        let policy = parse_unknown_types(unknown_types)?;
+        let config = build_source_config(table, query, schema, cursor_column, policy)?;
         build_source(py, &self.inner, config)
     }
 
@@ -217,6 +215,14 @@ impl PyPostgresConnection {
         if tables.is_empty() {
             return Err(ConfigError::new_err("tables must not be empty"));
         }
+        if let Some(ref s) = schema
+            && s.trim().is_empty()
+        {
+            return Err(ConfigError::new_err(
+                "schema name must not be empty when specified",
+            ));
+        }
+        let policy = parse_unknown_types(unknown_types)?;
 
         let mut sources = Vec::with_capacity(tables.len());
         for raw_table in &tables {
@@ -229,7 +235,7 @@ impl PyPostgresConnection {
                 None,
                 effective_schema,
                 cursor_column.clone(),
-                unknown_types,
+                policy,
             )?;
             sources.push(build_source(py, &self.inner, config)?);
         }
@@ -284,7 +290,8 @@ impl PyPostgresSource {
         cursor_column: Option<String>,
         unknown_types: &str,
     ) -> PyResult<Self> {
-        let config = build_source_config(table, query, schema, cursor_column, unknown_types)?;
+        let policy = parse_unknown_types(unknown_types)?;
+        let config = build_source_config(table, query, schema, cursor_column, policy)?;
         build_source(py, &connection.inner, config)
     }
 
