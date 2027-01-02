@@ -71,7 +71,7 @@ impl PipelineConfig {
         Ok(())
     }
 
-    /// Validate `ExtractionMetadata` collisions and active `cursor_column`
+    /// Validate **Extraction Metadata** collisions and active `cursor_column`
     /// compatibility against `schema`.
     ///
     /// Extraction Metadata collisions are checked before `Cursor` errors.

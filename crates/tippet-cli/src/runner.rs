@@ -123,7 +123,7 @@ fn build_pipeline_config(pipeline: &ResolvedPipeline) -> PipelineConfig {
     }
 }
 
-/// Validate all static connector, sink, source, and Extraction Metadata configuration
+/// Validate all static connector, sink, source, and **Pipeline** configuration
 /// upfront before any state store is initialized or any **Pipeline** runs.
 fn validate_pipelines(
     registry: &ConnectorRegistry,
@@ -286,7 +286,7 @@ async fn execute_dry_run(
     run_start: Instant,
 ) -> Result<RunReport, CliError> {
     // Validate referenced state-store and sink connections without mutating state or writing files.
-    // (Source connections are exercised directly via `source.schema().await` below.)
+    // (Static-schema Source connections are exercised via `validate_source` below.)
     let mut checked_conns = HashSet::new();
     for pipeline in &pipelines {
         let state_conn = match &pipeline.state.backend {
