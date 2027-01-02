@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -138,6 +140,74 @@ struct StateContext {
     store: Arc<dyn StateStore>,
 }
 
+/// Orchestrates per-run **Extraction Metadata** schema caching/decoration and
+/// **Cursor** tracking for a single `Pipeline` execution.
+struct BatchProcessor {
+    decorator: Option<MetadataDecorator>,
+    cursor_tracker: Option<CursorTracker>,
+}
+
+impl BatchProcessor {
+    async fn prepare(
+        config: &PipelineConfig,
+        source: &dyn Source,
+        cursor_column: Option<String>,
+        run_started_at: DateTime<Utc>,
+    ) -> Result<Self> {
+        let mut decorator =
+            MetadataDecorator::for_run(&config.extraction_metadata, run_started_at)?;
+
+        let cursor_tracker = if source.has_static_schema() {
+            if decorator.is_some() || cursor_column.is_some() {
+                let schema = source.schema().await?;
+                if let Some(ref mut dec) = decorator {
+                    dec.resolve_output_schema(&schema)?;
+                }
+                cursor_column
+                    .map(|col| CursorTracker::new(col, schema.as_ref()))
+                    .transpose()?
+            } else {
+                None
+            }
+        } else {
+            cursor_column.map(CursorTracker::deferred)
+        };
+
+        Ok(Self {
+            decorator,
+            cursor_tracker,
+        })
+    }
+
+    fn seed_prior(&mut self, prior_value: Option<Value>) -> Result<()> {
+        if let Some(ref mut tracker) = self.cursor_tracker {
+            tracker.seed_prior(prior_value)?;
+        }
+        Ok(())
+    }
+
+    fn process_batch(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
+        let output_schema = match &mut self.decorator {
+            Some(dec) => Some(dec.resolve_output_schema(batch.schema_ref())?),
+            None => None,
+        };
+        if let Some(ref mut tracker) = self.cursor_tracker {
+            tracker.observe_batch(&batch)?;
+        }
+        match (&self.decorator, output_schema) {
+            (Some(dec), Some(schema)) => dec.decorate_batch_with_schema(batch, schema),
+            _ => Ok(batch),
+        }
+    }
+
+    fn finish_cursor(self) -> Result<Option<Value>> {
+        match self.cursor_tracker {
+            Some(tracker) => tracker.finish(),
+            None => Ok(None),
+        }
+    }
+}
+
 /// Streams Arrow `RecordBatch`es concurrently from one `Source` to one `Sink`
 /// over a bounded async channel.
 pub struct Pipeline {
@@ -195,35 +265,17 @@ impl Pipeline {
         let state_ctx = self.resolve_state_context()?;
         let start = Instant::now();
         let run_started_at = Utc::now();
-        let decorator = MetadataDecorator::for_run(&self.config.extraction_metadata)?;
         let cursor_column = state_ctx.as_ref().and_then(|ctx| ctx.cursor_column.clone());
-
-        let has_static_schema = self.source.has_static_schema();
-        let mut cursor_tracker = if has_static_schema {
-            if decorator.is_some() || cursor_column.is_some() {
-                let schema = self.source.schema().await?;
-                if let Some(ref dec) = decorator {
-                    dec.check_schema(schema.as_ref())?;
-                }
-                match cursor_column {
-                    Some(col) => Some(CursorTracker::new(col, schema.as_ref())?),
-                    None => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            cursor_column.map(CursorTracker::deferred)
-        };
+        let mut processor =
+            BatchProcessor::prepare(&self.config, self.source.as_ref(), cursor_column, run_started_at)
+                .await?;
 
         let prior_cursor = match &state_ctx {
             Some(ctx) => ctx.store.get(&ctx.pipeline_id).await?,
             None => None,
         };
 
-        if let Some(ref mut tracker) = cursor_tracker {
-            tracker.seed_prior(prior_cursor.as_ref().and_then(|c| c.cursor_value.clone()))?;
-        }
+        processor.seed_prior(prior_cursor.as_ref().and_then(|c| c.cursor_value.clone()))?;
 
         let options = ExtractOptions {
             batch_size: self.config.batch_size,
@@ -253,19 +305,8 @@ impl Pipeline {
         while let Some(batch) = rx.recv().await {
             let batch_rows = batch.num_rows() as u64;
             let result = async {
-                if !has_static_schema
-                    && batches_processed == 0
-                    && let Some(ref dec) = decorator
-                {
-                    dec.check_schema(batch.schema().as_ref())?;
-                }
-                if let Some(ref mut tracker) = cursor_tracker {
-                    tracker.observe_batch(&batch)?;
-                }
-                match &decorator {
-                    Some(dec) => self.sink.write_batch(dec.decorate_batch(batch)?).await,
-                    None => self.sink.write_batch(batch).await,
-                }
+                let out_batch = processor.process_batch(batch)?;
+                self.sink.write_batch(out_batch).await
             }
             .await;
             if let Err(err) = result {
@@ -286,10 +327,7 @@ impl Pipeline {
 
         let committed_cursor = match state_ctx {
             Some(ctx) => {
-                let cursor_value = match cursor_tracker {
-                    Some(tracker) => tracker.finish()?,
-                    None => None,
-                };
+                let cursor_value = processor.finish_cursor()?;
                 let cursor = Cursor {
                     pipeline_id: ctx.pipeline_id,
                     last_extracted_at: run_started_at,

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -122,12 +122,16 @@ pub(crate) struct MetadataDecorator {
     run_id: Option<String>,
     tags: Vec<(String, String)>,
     metadata_fields: Vec<Arc<Field>>,
+    cached_schema: Option<(SchemaRef, SchemaRef)>,
 }
 
 impl MetadataDecorator {
     /// Build a decorator for a single `Pipeline` run, returning `Ok(None)` when
     /// Extraction Metadata is disabled or configures no columns.
-    pub(crate) fn for_run(config: &ExtractionMetadataConfig) -> Result<Option<Self>> {
+    pub(crate) fn for_run(
+        config: &ExtractionMetadataConfig,
+        run_started_at: DateTime<Utc>,
+    ) -> Result<Option<Self>> {
         if !config.enabled {
             return Ok(None);
         }
@@ -140,7 +144,7 @@ impl MetadataDecorator {
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 false,
             )));
-            Some(Utc::now().timestamp_micros())
+            Some(run_started_at.timestamp_micros())
         } else {
             None
         };
@@ -167,18 +171,29 @@ impl MetadataDecorator {
             run_id,
             tags,
             metadata_fields,
+            cached_schema: None,
         }))
     }
 
-    pub(crate) fn check_schema(&self, source_schema: &Schema) -> Result<()> {
+    /// Resolve and cache the decorated output schema for `source_schema`,
+    /// rejecting any column name collisions when building a new entry.
+    pub(crate) fn resolve_output_schema(&mut self, source_schema: &SchemaRef) -> Result<SchemaRef> {
+        if let Some((cached_src, cached_out)) = &self.cached_schema
+            && (Arc::ptr_eq(cached_src, source_schema)
+                || cached_src.as_ref() == source_schema.as_ref())
+        {
+            return Ok(Arc::clone(cached_out));
+        }
+        let output_schema = self.decorate_schema(source_schema.as_ref())?;
+        self.cached_schema = Some((Arc::clone(source_schema), Arc::clone(&output_schema)));
+        Ok(output_schema)
+    }
+
+    fn decorate_schema(&self, source_schema: &Schema) -> Result<SchemaRef> {
         check_column_collisions(
             source_schema,
             self.metadata_fields.iter().map(|f| f.name().as_str()),
-        )
-    }
-
-    pub(crate) fn decorate_schema(&self, source_schema: &Schema) -> Result<SchemaRef> {
-        self.check_schema(source_schema)?;
+        )?;
         let mut fields =
             Vec::with_capacity(source_schema.fields().len() + self.metadata_fields.len());
         fields.extend(source_schema.fields().iter().cloned());
@@ -189,9 +204,12 @@ impl MetadataDecorator {
         )))
     }
 
-    pub(crate) fn decorate_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
+    pub(crate) fn decorate_batch_with_schema(
+        &self,
+        batch: RecordBatch,
+        output_schema: SchemaRef,
+    ) -> Result<RecordBatch> {
         let num_rows = batch.num_rows();
-        let output_schema = self.decorate_schema(batch.schema().as_ref())?;
 
         let mut columns: Vec<ArrayRef> =
             Vec::with_capacity(batch.num_columns() + self.metadata_fields.len());

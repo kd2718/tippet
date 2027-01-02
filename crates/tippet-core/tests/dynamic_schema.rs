@@ -795,3 +795,66 @@ async fn dynamic_source_with_extraction_metadata_and_cursor_column_decorates_and
     let store = FileStateStore::new(&state_path);
     assert_eq!(store.get("dynamic_orders").await.unwrap(), Some(cursor));
 }
+
+#[tokio::test]
+async fn dynamic_source_reuses_cached_metadata_output_schema_and_rebuilds_on_schema_change() {
+    let b1 = make_batch(&[1], &[Some("alice")]);
+    let b2 = make_batch(&[2], &[Some("bob")]);
+
+    let expanded_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("extra", DataType::Utf8, true),
+    ]));
+    let b3 = RecordBatch::try_new(
+        Arc::clone(&expanded_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![3])),
+            Arc::new(StringArray::from(vec![Some("carol")])),
+            Arc::new(StringArray::from(vec![Some("v1")])),
+        ],
+    )
+    .unwrap();
+    let b4 = RecordBatch::try_new(
+        expanded_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![4])),
+            Arc::new(StringArray::from(vec![Some("dave")])),
+            Arc::new(StringArray::from(vec![Some("v2")])),
+        ],
+    )
+    .unwrap();
+
+    let source = DynamicSource::new(vec![b1, b2, b3, b4]);
+    let (sink, sink_state) = FakeSink::new();
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        ..Default::default()
+    };
+
+    Pipeline::new(Box::new(source), Box::new(sink), config)
+        .run()
+        .await
+        .expect("dynamic pipeline with schema evolution should succeed");
+
+    let received = sink_state.received.lock().unwrap();
+    assert_eq!(received.len(), 4);
+    assert!(
+        Arc::ptr_eq(&received[0].schema(), &received[1].schema()),
+        "matching dynamic batches must reuse cached output SchemaRef"
+    );
+    assert!(!Arc::ptr_eq(&received[1].schema(), &received[2].schema()));
+    assert_eq!(
+        received[2]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "name", "extra", EXTRACTED_AT_COLUMN, RUN_ID_COLUMN]
+    );
+    assert!(
+        Arc::ptr_eq(&received[2].schema(), &received[3].schema()),
+        "subsequent matching batches after schema change must reuse rebuilt SchemaRef"
+    );
+}

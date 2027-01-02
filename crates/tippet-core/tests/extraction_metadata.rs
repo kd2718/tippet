@@ -8,11 +8,11 @@ use std::time::Duration;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::Utc;
-use common::{FakeSink, id_name_schema as source_schema, make_id_name_batch as make_batch};
+use common::{FakeSink, SpyStateStore, id_name_schema as source_schema, make_id_name_batch as make_batch};
 use futures_util::stream;
 use tippet_core::{
     EXTRACTED_AT_COLUMN, Error, ExtractOptions, ExtractionMetadataConfig, Pipeline, PipelineConfig,
-    RUN_ID_COLUMN, RecordBatchStream, Result, Source, async_trait,
+    RUN_ID_COLUMN, RecordBatchStream, Result, Source, StateConfig, StateStore, async_trait,
 };
 use uuid::Uuid;
 
@@ -493,4 +493,81 @@ async fn batch_schema_collision_not_in_advertised_schema_still_fails_before_writ
     );
     assert!(sink_state.received.lock().unwrap().is_empty());
     assert!(!sink_state.finished.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn static_source_reuses_cached_metadata_output_schema_across_batches() {
+    let b1 = make_batch(&[1], &[Some("alice")]);
+    let b2 = make_batch(&[2], &[Some("bob")]);
+
+    // Build a third batch with a structurally equal but distinct Arc<Schema>.
+    let distinct_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    assert!(!Arc::ptr_eq(&b1.schema(), &distinct_schema));
+    let b3 = RecordBatch::try_new(
+        distinct_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![3])),
+            Arc::new(StringArray::from(vec![Some("carol")])),
+        ],
+    )
+    .unwrap();
+
+    let source = FakeSource::new(source_schema(), vec![b1, b2, b3]);
+    let (sink, sink_state) = FakeSink::new();
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig::standard(),
+        ..Default::default()
+    };
+
+    Pipeline::new(Box::new(source), Box::new(sink), config)
+        .run()
+        .await
+        .expect("pipeline should succeed");
+
+    let received = sink_state.received.lock().unwrap();
+    assert_eq!(received.len(), 3);
+    assert!(
+        Arc::ptr_eq(&received[0].schema(), &received[1].schema()),
+        "batches with shared source SchemaRef must reuse cached output SchemaRef"
+    );
+    assert!(
+        Arc::ptr_eq(&received[0].schema(), &received[2].schema()),
+        "batches with structurally equal distinct SchemaRef must reuse cached output SchemaRef"
+    );
+}
+
+#[tokio::test]
+async fn extracted_at_matches_committed_cursor_last_extracted_at() {
+    let source = FakeSource::new(source_schema(), vec![make_batch(&[1, 2], &[Some("a"), Some("b")])]);
+    let (sink, sink_state) = FakeSink::new();
+    let spy = Arc::new(SpyStateStore::default());
+    let config = PipelineConfig {
+        extraction_metadata: ExtractionMetadataConfig {
+            enabled: true,
+            include_extracted_at: true,
+            include_run_id: false,
+            tags: BTreeMap::new(),
+        },
+        state: StateConfig::enabled("orders"),
+        ..Default::default()
+    };
+
+    let summary = Pipeline::new(Box::new(source), Box::new(sink), config)
+        .with_state_store(Arc::clone(&spy) as Arc<dyn StateStore>)
+        .run()
+        .await
+        .expect("pipeline should succeed");
+
+    let cursor = summary.cursor.expect("cursor should be committed");
+    let received = sink_state.received.lock().unwrap();
+    let ts_col = received[0]
+        .column(2)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(ts_col.value(0), cursor.last_extracted_at.timestamp_micros());
+    assert_eq!(ts_col.value(1), cursor.last_extracted_at.timestamp_micros());
 }
